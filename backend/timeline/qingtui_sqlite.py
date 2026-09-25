@@ -280,6 +280,77 @@ def daily_summary_sqlite(date: str = None, cids: list = None) -> dict:
     }
 
 
+_name_map_cache = None
+
+
+def _get_name_map() -> dict:
+    """构建 {account_id: 姓名} 全局映射 (带缓存).
+
+    三个来源合并:
+    1. channel_member.remarks — 群内备注名 (最可靠)
+    2. chat_message_box content 的 refSenderName — 引用消息中的发送者名
+    3. 消息 @mentions 提取 — @姓名 → uid 匹配 (覆盖面最广)
+    """
+    global _name_map_cache
+    if _name_map_cache is not None:
+        return _name_map_cache
+    c = _conn()
+    if not c:
+        _name_map_cache = {}
+        return _name_map_cache
+    nm = {}
+    try:
+        # 1. channel_member.remarks
+        for r in c.execute(
+            'SELECT account_id, remarks FROM channel_member WHERE remarks != ""'
+        ).fetchall():
+            if r["account_id"] not in nm:
+                nm[r["account_id"]] = r["remarks"]
+
+        # 2. refSenderName from chat_message_box
+        for r in c.execute(
+            "SELECT content FROM chat_message_box WHERE content LIKE '%refSenderName%'"
+        ).fetchall():
+            try:
+                obj = json.loads(r["content"])
+                msg = obj.get("msg", {})
+                sid = msg.get("refSenderId", "")
+                sname = msg.get("refSenderName", "")
+                if sid and sname and sid not in nm:
+                    nm[sid] = sname
+            except Exception:
+                pass
+
+        # 3. @mentions: uid → @姓名 提取
+        for i in range(20):
+            try:
+                for r in c.execute(
+                    f'SELECT content FROM message_{i} '
+                    f'WHERE content LIKE "%at%" AND content LIKE "%uid%"'
+                ).fetchall():
+                    try:
+                        obj = json.loads(r["content"])
+                        msg = obj.get("msg", obj)
+                        body = msg.get("body", obj.get("body", ""))
+                        for info in msg.get("msgInfos", []):
+                            for at in info.get("at", []):
+                                uid = at.get("uid", "")
+                                if uid and uid not in nm and body:
+                                    m = re.search(r'@([^\s@]+)', body)
+                                    if m:
+                                        nm[uid] = m.group(1)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        c.close()
+    _name_map_cache = nm
+    return nm
+
+
 def _load_chat_messages(chat_id: str) -> list:
     """加载某群全部消息 (按时间升序), 供上下文游标分页使用."""
     c = _conn()
@@ -309,10 +380,18 @@ def _load_chat_messages(chat_id: str) -> list:
 
 
 def _fmt_msg(m: dict, is_target: bool = False) -> dict:
+    nm = _get_name_map()
+    sender_id = m.get("from", "")
+    is_me = sender_id == ME
+    sender_name = "我" if is_me else nm.get(sender_id, "")
+    if not sender_name:
+        # 未知用户: 短 ID 兜底
+        sender_name = sender_id[:8] if sender_id else "未知"
     return {
-        "msg_id": m["msg_id"],
-        "mine": m["from"] == ME,
-        "time": time.strftime("%H:%M", time.localtime(m["ts"] / 1000)),
+        "msg_id": m.get("msg_id", ""),
+        "mine": is_me,
+        "sender": sender_name,
+        "time": time.strftime("%m-%d %H:%M", time.localtime(m["ts"] / 1000)),
         "ts": m["ts"],
         "text": m["body"],
         "is_target": is_target,

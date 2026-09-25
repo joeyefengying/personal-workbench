@@ -553,6 +553,11 @@ async function doDocGenerate() {
       if (paths.length) {
         message.info(`已保存到 ${paths.length} 个位置`)
       }
+      // 显示生成的 Markdown 预览
+      if (d.markdown) {
+        exportMd.value = d.markdown
+        exportVisible.value = true
+      }
     } else {
       message.error(d.error || '生成失败')
     }
@@ -886,7 +891,7 @@ async function doDocGenerate() {
           <a-space>
             <a-button size="small" @click="doDocPreview">刷新预览</a-button>
             <a-button size="small" type="primary" :loading="docGenerating" @click="doDocGenerate">
-              📥 生成 DOC 文件
+              📥 生成 Markdown
             </a-button>
           </a-space>
         </div>

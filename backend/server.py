@@ -1781,12 +1781,12 @@ def weekly_doc_weeks():
 
 @app.post("/api/weekly/doc/generate")
 def weekly_doc_generate(payload: dict | None = None):
-    """生成工作周报 .doc 文件. payload: {week_start: 'YYYY-MM-DD'}"""
+    """生成工作周报 Markdown 文件. payload: {week_start: 'YYYY-MM-DD'}"""
     import datetime as _dt
     payload = payload or {}
     week_start_str = payload.get("week_start", "")
     try:
-        from weekly_report_doc import generate_doc, _check_existing
+        from weekly_report_doc import generate_md, _check_existing
         if week_start_str:
             try:
                 week_start = _dt.datetime.strptime(week_start_str, "%Y-%m-%d").date()
@@ -1796,7 +1796,7 @@ def weekly_doc_generate(payload: dict | None = None):
             week_start = None  # 默认上周
         # 检查是否已有
         existing = _check_existing(week_start) if week_start else []
-        result = generate_doc(week_start)
+        result = generate_md(week_start)
         if result.get("ok"):
             result["existing"] = existing
         return result

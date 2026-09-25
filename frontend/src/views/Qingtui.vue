@@ -110,6 +110,8 @@ async function openGeneratedDoc(doc) {
 
 // 统一入口: 有缓存用缓存, 无缓存用 API 生成
 async function openDocDirect(doc) {
+  // 每次直开前先刷新缓存 (用户可能刚在轻推 app 里打开了文档)
+  await loadCachedDocs()
   const fid = cachedFileId(doc)
   if (fid) {
     await openCachedDoc(fid)
@@ -203,6 +205,11 @@ const ctx = ref({
 })
 const ctxBodyRef = ref(null)
 
+function openTodoContext(t) {
+  if (!t.chat_id || !t.msg_ts) return
+  openContext({ chat_id: t.chat_id, ts: t.msg_ts, text: t.title })
+}
+
 async function openContext(h) {
   ctx.value = {
     visible: true, loading: true, messages: [], targetText: h.text,
@@ -295,6 +302,11 @@ async function loadDocs() {
     docsData.value = d.ok ? d : null
   } catch (e) { docsData.value = null }
   finally { docsLoading.value = false }
+}
+
+async function refreshDocs() {
+  // 群文档刷新: 同时刷新文档列表 + LevelDB 缓存
+  await Promise.all([loadDocs(), loadCachedDocs()])
 }
 
 // ── 待办操作 ──
@@ -397,7 +409,7 @@ watch(todoFilter, () => { loadTodos() })
       <div class="qt-header-spacer" />
       <a-date-picker v-if="activeTab === 'messages'" v-model:value="date" value-format="YYYY-MM-DD" size="small" :allow-clear="false" />
       <a-button v-if="activeTab === 'todos'" type="primary" size="small" :loading="todosAnalyzing" @click="doAnalyze">🔍 重新分析</a-button>
-      <a-button class="wb-btn" size="small" :loading="activeTab === 'messages' ? summaryLoading : activeTab === 'docs' ? docsLoading : todosLoading" @click="activeTab === 'messages' ? refreshAll() : activeTab === 'docs' ? loadDocs() : loadTodos()">刷新</a-button>
+      <a-button class="wb-btn" size="small" :loading="activeTab === 'messages' ? summaryLoading : activeTab === 'docs' ? docsLoading : todosLoading" @click="activeTab === 'messages' ? refreshAll() : activeTab === 'docs' ? refreshDocs() : loadTodos()">刷新</a-button>
     </div>
 
     <!-- Tab 切换 -->
@@ -476,6 +488,7 @@ watch(todoFilter, () => { loadTodos() })
                       <span class="qt-todo-time">{{ t.time_str }}</span>
                       <span v-if="t.related_count > 1" class="qt-todo-rel">📌 {{ t.related_count }}条相关</span>
                       <span v-if="t.source === 'manual'" class="qt-todo-manual">✋ 手动</span>
+                      <a-button v-if="t.chat_id && t.msg_ts" size="small" type="link" class="qt-todo-ctx-btn" @click="openTodoContext(t)">📎 上下文</a-button>
                     </div>
                     <!-- 评分明细 -->
                     <div class="qt-todo-detail" v-if="t.score_detail?.matched_kw?.length">
@@ -568,6 +581,7 @@ watch(todoFilter, () => { loadTodos() })
             </span>
           </div>
           <a-checkbox v-model:checked="docsShowArticle" size="small">显示企业号文章</a-checkbox>
+          <span class="qt-doc-cache-info">📦 缓存 {{ Object.keys(cachedDocMap).length }} 个</span>
         </div>
         <a-spin :spinning="docsLoading">
           <div class="qt-docs-list" v-if="docsFiltered.length">
@@ -606,7 +620,7 @@ watch(todoFilter, () => { loadTodos() })
           <div v-if="ctx.hasMoreBefore" class="ctx-more"><a-spin size="small" v-if="ctx.loadingMore" /><span v-else>向上滚动加载更早消息…</span></div>
           <div class="ctx-list">
             <div v-for="(m, i) in ctx.messages" :key="m.ts + '-' + i" class="ctx-msg" :class="{ mine: m.mine, target: m.is_target }">
-              <div class="ctx-meta"><span class="ctx-time">{{ m.time }}</span><a-tag :color="m.mine ? 'green' : 'blue'" size="small">{{ m.mine ? '我' : '对方' }}</a-tag><a-tag v-if="m.is_target" color="red" size="small">目标</a-tag></div>
+              <div class="ctx-meta"><span class="ctx-time">{{ m.time }}</span><a-tag :color="m.mine ? 'green' : 'blue'" size="small">{{ m.sender }}</a-tag><a-tag v-if="m.is_target" color="red" size="small">目标</a-tag></div>
               <div class="ctx-body">{{ m.text }}</div>
             </div>
           </div>
@@ -706,6 +720,9 @@ watch(todoFilter, () => { loadTodos() })
 .qt-todo-detail { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
 .qt-todo-kw { font-size: 11px; color: #888; background: #f5f7fa; padding: 1px 6px; border-radius: 4px; }
 .qt-todo-actions { flex-shrink: 0; display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+.qt-todo-ctx-btn { padding: 0 4px; height: auto; font-size: 12px; }
+
+.qt-doc-cache-info { font-size: 12px; color: #5e6ad2; font-weight: 500; white-space: nowrap; margin-left: auto; }
 
 /* ── 群文档 ── */
 .qt-docs-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; background: #fff; border: 1px solid #eef0f3; border-radius: 10px; padding: 10px 14px; }

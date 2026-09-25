@@ -279,17 +279,12 @@ def _build_next_week_plans(ai_summary: str) -> list:
     return plans[:5] if plans else defaults
 
 
-def generate_doc(week_start: datetime.date = None) -> dict:
-    """生成工作周报 doc. 返回 {ok, path, filename, week_label}."""
+def generate_md(week_start: datetime.date = None) -> dict:
+    """生成工作周报 Markdown 文件. 返回 {ok, path, filename, week_label, markdown}."""
     if week_start is None:
         week_start, week_end = _get_week_range()
     else:
         week_end = week_start + datetime.timedelta(days=6)
-
-    # 验证模板
-    tpl = _find_template()
-    if not tpl:
-        return {"ok": False, "error": f"模板文件未找到。请确认 {TEMPLATE_NAME} 存在。"}
 
     # 提取轻推数据 (用于 group_spans)
     qt_data = _analyze_week(week_start, week_end)
@@ -302,114 +297,87 @@ def generate_doc(week_start: datetime.date = None) -> dict:
     # 动态生成工作项 (替换硬编码)
     work_items = _build_work_items_from_data(week_start, weekly_data, group_spans)
 
-    # 生成文档
-    doc = Document()
-    style = doc.styles['Normal']
-    style.font.name = '宋体'
-    style.font.size = Pt(10.5)
-    style._element.rPr.rFonts.set(qn('w:eastAsia'), '宋体')
-
-    # ────── 标题 ──────
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run('Project Weekly Status Report'); r.font.size = Pt(16); r.font.bold = True; r.font.name = 'Arial'
-    p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run('项目工作周报告'); r.font.size = Pt(15); r.font.bold = True
-    doc.add_paragraph()
-
-    # ────── 报告周期 ──────
-    ws_str = week_start.strftime('%Y年%m月%d日')
-    we_str = week_end.strftime('%Y年%m月%d日')
+    # ────── 构建 Markdown ──────
+    ws_str = week_start.strftime('%Y年 %m月 %d日')
+    we_str = week_end.strftime('%Y年%m月 %d日')
     today_str = datetime.date.today().strftime('%Y年%m月%d日')
-    for label, v1, v2 in [
-        ('报告周', f'始：{ws_str}', f'至：{we_str}'),
-        ('报告人', '张浩', ''),
-        ('报告日期', today_str, ''),
-    ]:
-        p = doc.add_paragraph()
-        r = p.add_run(f'{label}  '); r.font.bold = True
-        p.add_run(v1)
-        if v2: p.add_run('    ' + v2)
-    doc.add_paragraph()
+    ws_short = week_start.strftime('%m%d')
+    we_short = week_end.strftime('%m%d')
 
-    # ────── 1 工作内容 (动态生成) ──────
-    p = doc.add_paragraph()
-    r = p.add_run('1     工作内容'); r.font.bold = True; r.font.size = Pt(12)
-    doc.add_paragraph()
+    md_lines = []
+    md_lines.append('# 项目工作周报告')
+    md_lines.append('')
+    md_lines.append(f'**报告周**')
+    md_lines.append(f'始：{ws_str}')
+    md_lines.append(f'至：{we_str}')
+    md_lines.append('')
+    md_lines.append(f'**报告人**：张浩')
+    md_lines.append(f'**报告日期**：{today_str}')
+    md_lines.append('')
+    md_lines.append('---')
+    md_lines.append('')
 
-    table = doc.add_table(rows=1, cols=7)
-    table.style = 'Table Grid'
-    for i, h in enumerate(['编号', '描述', '执行人', '完成状况', '原计划\n完成日期', '变更\n完成日期', '实际\n完成日期']):
-        _set_cell(table.rows[0].cells[i], h, bold=True, align='center')
-
+    # 1 工作内容
+    md_lines.append('## 1 工作内容')
+    md_lines.append('')
+    md_lines.append('| 编号 | 描述 | 执行人 | 完成状况 | 原计划完成日期 | 变更完成日期 | 实际完成日期 |')
+    md_lines.append('|------|------|--------|----------|----------------|--------------|--------------|')
     for item in work_items:
-        row = table.add_row().cells
-        aligns = ['center', 'left', 'center', 'center', 'center', 'center', 'center']
-        for i, val in enumerate(item):
-            _set_cell(row[i], val, align=aligns[i])
+        no, desc, person, status, plan_d, change_d, actual_d = item
+        # 转义 markdown 表格中的 |
+        desc_clean = desc.replace('|', '\\|').replace('\n', '<br>')
+        md_lines.append(f'| {no} | {desc_clean} | {person} | {status} | {plan_d} | {change_d} | {actual_d} |')
+    md_lines.append('')
+    md_lines.append('---')
+    md_lines.append('')
 
-    # 空行
-    for _ in range(4):
-        table.add_row()
+    # 2 问题汇报
+    md_lines.append('## 2 问题汇报（含风险与潜在问题）')
+    md_lines.append('')
+    md_lines.append('### 2.1 问题统计')
+    md_lines.append('')
+    md_lines.append('| 项目 | 上周遗留的突出问题 | 本周已结束的问题 | 本周新增问题 | 突出问题累计 |')
+    md_lines.append('|------|-------------------|-----------------|-------------|-------------|')
+    md_lines.append('| 数量 | 0 | 0 | 0 | 0 |')
+    md_lines.append('')
+    md_lines.append('### 2.2 突出问题综述')
+    md_lines.append('')
+    md_lines.append('| 编号 | 描述 |')
+    md_lines.append('|------|------|')
+    md_lines.append(f'| 1 | {"本周无突出问题。" if not ai_summary else ai_summary[:150]} |')
+    md_lines.append('')
+    md_lines.append('---')
+    md_lines.append('')
 
-    doc.add_paragraph()
-
-    # ────── 2 问题汇报 ──────
-    p = doc.add_paragraph(); r = p.add_run('2    问题汇报（含风险与潜在问题）'); r.font.bold = True; r.font.size = Pt(12)
-    doc.add_paragraph()
-    p = doc.add_paragraph(); r = p.add_run('2.1 问题统计'); r.font.bold = True
-
-    t2 = doc.add_table(rows=2, cols=5); t2.style = 'Table Grid'
-    for i, h in enumerate(['项目', '上周遗留的突出问题', '本周已结束的问题', '本周新增问题', '突出问题累计']):
-        _set_cell(t2.rows[0].cells[i], h, bold=True, align='center')
-    for i, v in enumerate(['数量', '0', '0', '0', '0']):
-        _set_cell(t2.rows[1].cells[i], v, align='center')
-    doc.add_paragraph()
-    p = doc.add_paragraph(); r = p.add_run('2.2 突出问题综述'); r.font.bold = True
-
-    t3 = doc.add_table(rows=2, cols=2); t3.style = 'Table Grid'
-    _set_cell(t3.rows[0].cells[0], '编号', bold=True, align='center')
-    _set_cell(t3.rows[0].cells[1], '描述', bold=True, align='center')
-    _set_cell(t3.rows[1].cells[0], '1', align='center')
-    _set_cell(t3.rows[1].cells[1], '本周无突出问题。' if not ai_summary else ai_summary[:150], align='left')
-    doc.add_paragraph()
-
-    # ────── 3 下周计划 (动态生成) ──────
-    p = doc.add_paragraph(); r = p.add_run('3   下周工作计划'); r.font.bold = True; r.font.size = Pt(12)
-    doc.add_paragraph()
-
+    # 3 下周计划
+    md_lines.append('## 3 下周工作计划')
+    md_lines.append('')
+    md_lines.append('| 编号 | 工作内容 |')
+    md_lines.append('|------|----------|')
     plans = _build_next_week_plans(ai_summary)
-    t4 = doc.add_table(rows=1, cols=2); t4.style = 'Table Grid'
-    _set_cell(t4.rows[0].cells[0], '编号', bold=True, align='center')
-    _set_cell(t4.rows[0].cells[1], '工作内容', bold=True, align='center')
     for idx, plan in enumerate(plans, 1):
-        row = t4.add_row().cells
-        _set_cell(row[0], str(idx), align='center')
-        _set_cell(row[1], plan, align='left')
+        md_lines.append(f'| {idx} | {plan} |')
+    md_lines.append('')
+
+    markdown = '\n'.join(md_lines)
 
     # ────── 保存 ──────
     _ensure_dirs()
-    ws_short = week_start.strftime('%Y%m%d')
-    ws_fmt = week_start.strftime('%m月%d日')
-    basename = f'五矿财务管控产研_工作周报_张浩（共享运营）_{ws_short}'
+    ws_fmt = week_start.strftime('%m%d')
+    we_fmt = week_end.strftime('%m%d')
+    basename = f'五矿财务管控产研_工作周报_张浩_{ws_fmt}-{we_fmt}'
     saved = []
     for out_dir in OUTPUT_DIRS:
-        docx_path = out_dir / f'{basename}.docx'
-        doc.save(str(docx_path))
-        # 转 .doc (兼容 WPS)
-        import subprocess
-        doc_path = out_dir / f'{basename}.doc'
-        subprocess.run(['textutil', '-convert', 'doc', str(docx_path),
-                       '-output', str(doc_path)], check=False)
-        saved.append(str(doc_path))
+        md_path = out_dir / f'{basename}.md'
+        md_path.write_text(markdown, encoding='utf-8')
+        saved.append(str(md_path))
 
     return {
         "ok": True,
-        "filename": f"{basename}.doc",
+        "filename": f"{basename}.md",
         "paths": saved,
         "week_label": f"{ws_str} ~ {we_str}",
-        "week_start": ws_fmt.replace('月', '/').replace('日', ''),
+        "markdown": markdown,
         "msg_count": qt_data['total_my'],
         "work_items_count": len(work_items),
         "ai_summary": ai_summary[:200],
@@ -464,11 +432,12 @@ def list_available_weeks() -> list:
 def _check_existing(week_start: datetime.date) -> list:
     """检查是否已有该周的周报文件."""
     _ensure_dirs()
-    ws_short = week_start.strftime('%Y%m%d')
-    basename = f'五矿财务管控产研_工作周报_张浩（共享运营）_{ws_short}'
+    ws_fmt = week_start.strftime('%m%d')
+    we_fmt = (week_start + datetime.timedelta(days=6)).strftime('%m%d')
+    basename = f'五矿财务管控产研_工作周报_张浩_{ws_fmt}-{we_fmt}'
     existing = []
     for out_dir in OUTPUT_DIRS:
-        for ext in ['.doc', '.docx']:
+        for ext in ['.md', '.doc', '.docx']:
             p = out_dir / f'{basename}{ext}'
             if p.exists():
                 existing.append(str(p))
