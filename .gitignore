@@ -21,3 +21,4 @@ backend/timeline/file_snapshot.json
 backend/performance/reports/
 # Smart todo runtime database
 backend/qingtui_data/todo_db.sqlite3
+backend/node_modules/
