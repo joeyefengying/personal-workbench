@@ -201,6 +201,19 @@ body {
   border-color: var(--wb-accent) !important;
 }
 .ant-btn-primary:hover { background: var(--wb-accent-hover) !important; }
+/* ghost 变体: 主题里 .ant-btn-primary 把背景强制成 accent 后, ghost 的
+   文字色仍是 antd 默认蓝 (#1677ff) -> 蓝字+蓝底, 标签看不见。
+   这里还原 ghost 的本意: 透明底 + accent 文字/描边, hover 才填充。 */
+.ant-btn-primary.ant-btn-background-ghost {
+  color: var(--wb-accent) !important;
+  background: transparent !important;
+  border-color: var(--wb-accent) !important;
+}
+.ant-btn-primary.ant-btn-background-ghost:hover {
+  color: #fff !important;
+  background: var(--wb-accent) !important;
+  border-color: var(--wb-accent) !important;
+}
 .ant-btn-sm { height: 28px !important; padding: 2px 10px !important; font-size: var(--wb-font-size-xs) !important; }
 
 /* ── Tag ── */
@@ -291,12 +304,24 @@ body {
 .ant-spin-dot-item { background: var(--wb-accent) !important; }
 
 /* ── Modal ── */
-.ant-modal-content { border-radius: var(--wb-radius-xl) !important; }
-.ant-modal-header { border-radius: var(--wb-radius-xl) var(--wb-radius-xl) 0 0 !important; padding: var(--wb-space-5) var(--wb-space-6) !important; }
+/* ant-design-vue 的 .ant-modal-content 自己带一层 padding（20px 24px）。
+   如果只在 header / body / footer 上再加 padding，两层会叠起来：
+   标题距弹窗顶 40px、内容距左右各 48px —— 弹窗又胖又空，就是这里。
+   所以把 content 的 padding 归零，内间距只由各段自己管
+   （Automation.vue 的日志弹窗一直是这么写的，这里把同一套口径提到全局，
+   7 个弹窗一起变紧凑）。 */
+.ant-modal-content { border-radius: var(--wb-radius-xl) !important; padding: 0 !important; }
+.ant-modal-header { border-radius: var(--wb-radius-xl) var(--wb-radius-xl) 0 0 !important; padding: var(--wb-space-4) var(--wb-space-5) !important; margin-bottom: 0 !important; }
 .ant-modal-title { font-weight: var(--wb-font-semibold) !important; font-size: var(--wb-font-size-lg) !important; }
-.ant-modal-body { padding: var(--wb-space-5) var(--wb-space-6) !important; }
-.ant-modal-footer { padding: var(--wb-space-3) var(--wb-space-6) var(--wb-space-5) !important; }
-.ant-modal-close-x { width: 44px !important; height: 44px !important; line-height: 44px !important; }
+.ant-modal-body { padding: var(--wb-space-4) var(--wb-space-5) !important; }
+.ant-modal-footer { padding: var(--wb-space-3) var(--wb-space-5) var(--wb-space-4) !important; margin-top: 0 !important; }
+/* 关闭按钮：命中区 32×32（默认 22 偏小），并与 header 的内间距对齐
+   （top = header 上内间距、right = header 右内间距，叉就正落在标题的同一条线上）。
+   ant-design-vue 4 里 .ant-modal-close 是按钮本体、.ant-modal-close-x 只是
+   它内部装图标的那层容器 —— 两者必须同尺寸。只把容器撑大（曾经撑到 44×44），
+   容器就从按钮左上角溢出，里面的叉按容器居中 → 被顶到按钮右下角外面，看着就是歪的。 */
+.ant-modal-close { width: 32px !important; height: 32px !important; top: var(--wb-space-4) !important; inset-inline-end: var(--wb-space-5) !important; }
+.ant-modal-close-x { width: 32px !important; height: 32px !important; line-height: 32px !important; }
 
 /* ── Popconfirm ── */
 .ant-popover-inner { border-radius: var(--wb-radius-md) !important; box-shadow: var(--wb-shadow-lg) !important; }

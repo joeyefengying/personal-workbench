@@ -12,7 +12,7 @@ const routes = [
     path: '/skills',
     name: 'skills',
     component: () => import('@/views/Skills.vue'),
-    meta: { title: 'Skill 能力', icon: '🧩' },
+    meta: { title: 'Skill 目录', icon: '🧩' },
   },
   {
     path: '/projects',
@@ -21,10 +21,22 @@ const routes = [
     meta: { title: '应用与项目', icon: '🗂️' },
   },
   {
+    path: '/contacts',
+    name: 'contacts',
+    component: () => import('@/views/Contacts.vue'),
+    meta: { title: '找人通讯录', icon: '📇' },
+  },
+  {
     path: '/automation',
     name: 'automation',
     component: () => import('@/views/Automation.vue'),
     meta: { title: '自动化任务', icon: '🔄' },
+  },
+  {
+    path: '/autoloop',
+    name: 'autoloop',
+    component: () => import('@/views/Autoloop.vue'),
+    meta: { title: '自动化中台', icon: '🤖' },
   },
   {
     path: '/qingtui',
@@ -55,6 +67,18 @@ const routes = [
     name: 'system',
     component: () => import('@/views/System.vue'),
     meta: { title: '系统设置', icon: '⚙️' },
+  },
+  {
+    path: '/archsite',
+    name: 'archsite',
+    component: () => import('@/views/DocsiteView.vue'),
+    meta: { title: '统建架构站', icon: '🏛️' },
+  },
+  {
+    path: '/archify',
+    name: 'archify',
+    component: () => import('@/views/ArchifyView.vue'),
+    meta: { title: '架构图总览', icon: '🏗️' },
   },
 ]
 

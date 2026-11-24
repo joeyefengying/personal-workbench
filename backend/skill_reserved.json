@@ -1,0 +1,13 @@
+{
+  "_readme": "「保留但暂不启用」的 skill 清单。含义：东西留着（skill 目录/归档不删），但不进「常用」推荐、不做启动入口、排序降权；等后续有对应节点（如上线）再复用。键 = skill slug，值 = {label, note, since, penalty, still_used_by}。",
+  "lcdp-version-monitor": {
+    "label": "LCDP 版本监控",
+    "note": "930 版本时建的，保留备用：后续有上线节点可复用，暂不启用（优先级低）",
+    "since": "2026-09-30",
+    "penalty": 0.3,
+    "still_used_by": [
+      "d7779bb47071 · LCDP版本监控-多应用拉取（每 6 小时跑一次，会话里确实加载了本 skill）",
+      "04f3b0664349 · LCDP版本监控-每日汇总（每天 9:30）"
+    ]
+  }
+}

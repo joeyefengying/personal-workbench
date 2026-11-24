@@ -1,0 +1,277 @@
+{
+  "_readme": "Skill 目录里的『常用命令』（一键复制）。key = skill 目录名（slug）。每条：label / cwd / cmd / note。cmd 写成可整段粘贴到终端的一行。",
+  "archify": [
+    {
+      "label": "出图并过四门禁（architecture 示例）",
+      "cmd": "node \"$HOME/.hermes/skills/creative/archify/bin/archify.mjs\" finalize architecture ./candidate.json ./fig1.html --quality showcase --json",
+      "note": "类型可换 workflow / sequence / dataflow / lifecycle；报 evidence-path-conflict 时先删产物 HTML 与 *.finalize*.json 再重跑"
+    },
+    {
+      "label": "环境自检（应为全绿）",
+      "cmd": "node \"$HOME/.hermes/skills/creative/archify/bin/archify.mjs\" doctor"
+    }
+  ],
+  "autonomous-evolution-loop": [
+    {
+      "label": "判断当前是否「闲着」（心跳/cron 用）",
+      "cmd": "python3 \"$HOME/.hermes/skills/autonomous-ai-agents/autonomous-evolution-loop/scripts/idle_check.py\""
+    }
+  ],
+  "career-materials": [
+    {
+      "label": "简历 md → docx（可编辑版）",
+      "cwd": "$HOME/Downloads/个人/简历-2026",
+      "cmd": "cd \"$HOME/Downloads/个人/简历-2026\" && pandoc 张浩-个人简历-2026.md -o 张浩-个人简历-2026.docx",
+      "note": "中文 PDF 走 Chrome headless（保字体），完整流程见 references/md-to-docx-pdf.md"
+    }
+  ],
+  "electron-development": [
+    {
+      "label": "看 / 解 Electron 的 asar 包",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/electron-development/scripts/probe-asar.py\" <app.asar> [内部路径...]",
+      "note": "不传内部路径 = 列全部条目；传了 = 解出对应文件"
+    }
+  ],
+  "excel-multisheet-report": [
+    {
+      "label": "畸形 xlsx 读成网格 JSON（openpyxl 打不开时用）",
+      "cmd": "python3 \"$HOME/.hermes/skills/data/excel-multisheet-report/scripts/xlsx_raw_grid.py\" <book.xlsx> /tmp/grid.json",
+      "note": "不依赖 openpyxl/pandas/calamine，直接解 zip 走原始 XML"
+    }
+  ],
+  "feature-audit": [
+    {
+      "label": "导出后端路由清单（留基线做 diff）",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/feature-audit/scripts/openapi_route_diff.py\" --save /tmp/routes.json",
+      "note": "默认比对 http://127.0.0.1:8787 的 /api/ 前缀；下次传 --diff /tmp/routes.json"
+    },
+    {
+      "label": "查拆模块后的未解析名字",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/feature-audit/scripts/unresolved_names_check.py\" <待检查目录> --allow-from <main.py>"
+    }
+  ],
+  "gitlab": [
+    {
+      "label": "先查是不是浅克隆（浅克隆下 git log / rev-list 全不可信）",
+      "cmd": "git rev-parse --is-shallow-repository",
+      "note": "返回 true ⇒ 先补全历史再下结论"
+    },
+    {
+      "label": "判断「提交丢了」是否只是历史重写",
+      "cmd": "bash \"$HOME/.hermes/skills/gitlab/gitlab/scripts/diagnose_lost_commits.sh\" <refA> <refB> [关键文件...]",
+      "note": "rebase / filter-repo / repack 后常见：祖先判定失败但内容其实一致"
+    },
+    {
+      "label": "探 GitLab 单次上传上限",
+      "cmd": "python3 \"$HOME/.hermes/skills/gitlab/gitlab/scripts/gitlab_upload_size_probe.py\" --project <数字projectId> --oauth",
+      "note": "必须用数字 project id，别用编码路径；凭据走环境变量"
+    }
+  ],
+  "hermes-agent": [
+    {
+      "label": "看 / 改配置",
+      "cmd": "hermes config get <key>   # 改: hermes config set <key> <value>"
+    },
+    {
+      "label": "定时任务清单",
+      "cmd": "hermes cron list"
+    },
+    {
+      "label": "问 Hermes 自己怎么用（推荐入口）",
+      "cmd": "hermes chat --skills hermes-agent",
+      "note": "改 Hermes 功能前先加载本 skill，权威文档 https://hermes-agent.nousresearch.com/docs"
+    }
+  ],
+  "lcdp-health-scan": [
+    {
+      "label": "看绑定总览（缺失明细）",
+      "cmd": "curl -s \"http://127.0.0.1:8787/api/binding-overview?refresh=true&workers=48\""
+    },
+    {
+      "label": "起绑定检查工作台（低码 workbench）",
+      "cwd": "$HOME/Downloads/project/cisdigital/low-code/workbench/backend",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/low-code/workbench/backend\" && python3 -m uvicorn main:app --host 127.0.0.1 --port 8787"
+    },
+    {
+      "label": "扫接口 schema 漂移",
+      "cwd": "$HOME/Downloads/project/cisdigital/low-code",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/low-code\" && python3 scripts/api_schema_monitor.py --check --json"
+    }
+  ],
+  "lcdp-script-dev": [
+    {
+      "label": "校验单页脚本（注入前必跑）",
+      "cmd": "node \"$HOME/.hermes/skills/software-development/lcdp-script-dev/scripts/validate_pagescript.js\" <script.js> --check-var formData",
+      "note": "4 项检查：语法 / TDZ / 未闭合注释 / 变量未定义"
+    },
+    {
+      "label": "批量校验一个目录",
+      "cmd": "node \"$HOME/.hermes/skills/software-development/lcdp-script-dev/scripts/validate_pagescript.js\" --batch <dir> --check-var formData"
+    }
+  ],
+  "low-code-platform-reverse": [
+    {
+      "label": "拉五矿源码到本机（内网 GitLab）",
+      "cmd": "bash \"$HOME/.hermes/skills/software-development/low-code-platform-reverse/scripts/pull_minmetals_repo.sh\" fe fe-minmetals-fm-fis-ap",
+      "note": "用法 pull_minmetals_repo.sh app|fe <仓库名> [big]；依赖已配好的 GCM 凭据"
+    },
+    {
+      "label": "起本地 LCDP 文档镜像站（:8300）",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/low-code-platform-reverse/scripts/docs_server.py\"",
+      "note": "浏览器开 http://127.0.0.1:8300/lcdp/docs/"
+    },
+    {
+      "label": "批量扫全部页面（运行时脚本 + test 环境）",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/low-code-platform-reverse/scripts/scan_all_pages.py\"",
+      "note": "脚本常量里写死 app 800895545233451040 与 test 环境 cookie 路径"
+    },
+    {
+      "label": "校验「页面→开发负责人」映射（写完 xlsx 必跑）",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/low-code-platform-reverse/scripts/verify_dev_mapping.py\" <task_dir>",
+      "note": "第 2 个参数缺省用分工表 20260408；校验无残留行、负责人都在分工表权威集合内"
+    }
+  ],
+  "minmetals-financial-frontend": [
+    {
+      "label": "确认我这条提交有没有合进 nightly",
+      "cwd": "\"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\"",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\" && git fetch --no-tags origin '+refs/heads/*:refs/remotes/origin/*' && (git merge-base --is-ancestor HEAD origin/nightly && echo \"✅ 已合进 nightly\" || echo \"⚠️ 未合进 nightly\")",
+      "note": "判断合没合一律用 merge-base --is-ancestor，别看 git log"
+    },
+    {
+      "label": "分页契约自检（有 FAIL 时退出码 1）",
+      "cwd": "\"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\"",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\" && python3 \"$HOME/.hermes/skills/software-development/minmetals-financial-frontend/scripts/check-pagination-contract.py\" --repo . --strict",
+      "note": "扫 src/ 下的分页参数契约，适合发版前当门禁"
+    },
+    {
+      "label": "扫惰性 i18n 缺失（叶子文案没预加载）",
+      "cwd": "\"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\"",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs\" && node \"$HOME/.hermes/skills/software-development/minmetals-financial-frontend/scripts/scan-lazy-i18n.mjs\" src"
+    }
+  ],
+  "ones-extract": [
+    {
+      "label": "从 ONES 全自动导出缺陷（改 config.yaml 后跑）",
+      "cwd": "\"$HOME/Downloads/project/cisdigital/_ones-defect-wf\"",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/_ones-defect-wf\" && python3 export.py",
+      "note": "cookie 用 ~/Downloads/浏览器下载/10.13.253.17_cookies.json；cookie 里 ct 的值同时就是 csrf token"
+    },
+    {
+      "label": "起缺陷修复审批台（:8000）",
+      "cwd": "\"$HOME/Downloads/project/cisdigital/_ones-defect-wf\"",
+      "cmd": "cd \"$HOME/Downloads/project/cisdigital/_ones-defect-wf\" && python3 server.py",
+      "note": "前端改完要 cd frontend && npx vite build（dist 被后端挂载）"
+    },
+    {
+      "label": "打开对话（排期提取 / 缺陷追踪）",
+      "cmd": "hermes chat --skills ones-extract",
+      "note": "缺陷导出口径见 references/bug-export-api.md"
+    }
+  ],
+  "open-source-readiness": [
+    {
+      "label": "开源前敏感信息扫描（客户标识串）",
+      "cmd": "bash \"$HOME/.hermes/skills/software-development/open-source-readiness/scripts/scan_sensitive.sh\" . minmetals 五矿 Minmetals 赛迪",
+      "note": "第 2 个参数起是客户/组织可识别串，按需替换"
+    },
+    {
+      "label": "开源前四项门禁",
+      "cmd": "npx tsc --noEmit && npx vitest run && npm run build && git status --short",
+      "note": "类型 0 error / 测试全过 / 构建过 / 工作区干净 —— 四项全过再谈开源"
+    }
+  ],
+  "prd-feature-index": [
+    {
+      "label": "生成 PRD 功能索引",
+      "cmd": "python3 \"$HOME/.hermes/skills/data/prd-feature-index/scripts/prd_feature_index.py\" --config <config.yaml>",
+      "note": "脚本自包含，不要用外部旧版覆盖它"
+    },
+    {
+      "label": "详设结构化提取（表/接口/错误码/金额精度）",
+      "cmd": "python3 \"$HOME/.hermes/skills/data/prd-feature-index/scripts/design_extractor.py\" --md-dir <归一化md目录> --out <structure.json>"
+    }
+  ],
+  "project-workbench": [
+    {
+      "label": "启动工作台后端（:8899）",
+      "cwd": "$HOME/Downloads/project/mine/personal-workbench",
+      "cmd": "cd \"$HOME/Downloads/project/mine/personal-workbench\" && /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 backend/server.py"
+    },
+    {
+      "label": "重建工作台前端",
+      "cwd": "$HOME/Downloads/project/mine/personal-workbench/frontend",
+      "cmd": "cd \"$HOME/Downloads/project/mine/personal-workbench/frontend\" && rm -rf dist node_modules/.vite && npx vite build",
+      "note": "必须先删 dist 与 .vite 缓存；命令要放后台跑"
+    },
+    {
+      "label": "重扫某项目的服务清单（只写不提交）",
+      "cmd": "/usr/local/bin/python3 \"$HOME/Downloads/project/mine/personal-workbench/backend/service_scanner.py\" <项目根目录> --id <项目id>",
+      "note": "加 --config apps.json --diff 只看差异；判死靠 HTTP 真响应，端口在听不算"
+    }
+  ],
+  "qingtui-drive": [
+    {
+      "label": "先看体积与清单（不下载）",
+      "cwd": "$HOME/.qingtui-tools",
+      "cmd": "cd \"$HOME/.qingtui-tools\" && python3 -u qt_download.py <folderId> \"<本地目标目录>\" --dry"
+    },
+    {
+      "label": "正式下载（后台跑，别前台等）",
+      "cwd": "$HOME/.qingtui-tools",
+      "cmd": "cd \"$HOME/.qingtui-tools\" && nohup python3 -u qt_download.py <folderId> \"<本地目标目录>\" --workers 4 > ~/.qingtui-tools/logs/dl.log 2>&1 &",
+      "note": "几十 GB 级目录以小时计；token 过期时脚本自身会从 LevelDB 重读"
+    }
+  ],
+  "release-package": [
+    {
+      "label": "先重建安装包再套发布模板",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/release-package/scripts/build-release-template.py\" --package",
+      "note": "不想重生成文档就加 --skip-manual"
+    },
+    {
+      "label": "打一个分享包（模板 + 自检门禁）",
+      "cmd": "python3 \"$HOME/.hermes/skills/software-development/release-package/scripts/build-share-package-template.py\""
+    }
+  ],
+  "second-brain": [
+    {
+      "label": "手动跑一次日结（cron 每天 23:50 自动跑）",
+      "cmd": "python3 \"$HOME/.hermes/scripts/second-brain-daily.py\""
+    }
+  ],
+  "skill-creator": [
+    {
+      "label": "校验一个 skill 的 frontmatter",
+      "cmd": "python3 \"$HOME/.hermes/skills/creator/skill-creator/scripts/quick_validate.py\" <skill 目录>"
+    },
+    {
+      "label": "把 skill 打成可分发包",
+      "cmd": "python3 \"$HOME/.hermes/skills/creator/skill-creator/scripts/package_skill.py\" <skill 目录> [输出目录]"
+    },
+    {
+      "label": "按 eval 结果改描述",
+      "cmd": "python3 \"$HOME/.hermes/skills/creator/skill-creator/scripts/improve_description.py\" --eval-results <results.json> --skill-path <skill 目录> --model <模型>"
+    }
+  ],
+  "system-architecture-report": [
+    {
+      "label": "多页 drawio 拆成单页（导出 PNG 用）",
+      "cmd": "python3 \"$HOME/.hermes/skills/data/system-architecture-report/scripts/split_drawio.py\" 应付报账_架构图集.drawio",
+      "note": "拆完逐页导出同名 .png"
+    }
+  ],
+  "weekly-report-gen": [
+    {
+      "label": "① 把本周内容填进五矿 Word 模板（出 .doc）",
+      "cwd": "$HOME/Downloads/我的项目/2026 年 1 月 7 日集团统建项目/03_财务系统/06_应付/周报",
+      "cmd": "cd \"$HOME/Downloads/我的项目/2026 年 1 月 7 日集团统建项目/03_财务系统/06_应付/周报\" && /usr/local/bin/python3 \"$HOME/.hermes/skills/workflows/weekly-report-gen/scripts/gen_weekly_doc.py\" _weekly_1026-1101.json --also-docx",
+      "note": "不加 --template 时自动取该目录里最新一份「工作周报*.doc」当底板；换周只改 json 文件名"
+    },
+    {
+      "label": "② 生成周报正文（md，由 Hermes 写内容）",
+      "cmd": "hermes chat --skills weekly-report-gen",
+      "note": "取数口径见 skill 的 references/data-sources.md；归因铁律见 SKILL.md 第 5 节"
+    }
+  ]
+}

@@ -23,8 +23,20 @@ export function projectStatus(id) {
 export function openPath(id) {
   return request(`/api/open/${id}`, { method: 'POST' })
 }
+/** 全部服务平铺表 (项目 -> 多个服务) */
+export function getServices() {
+  return request('/api/services')
+}
+/** 服务总览: 按 kind 计数 + 运行中清单 */
+export function getServicesSummary() {
+  return request('/api/services/summary')
+}
 export function getSkills() {
   return request('/api/skills')
+}
+/** 技能速查表(markdown 文本): 常用命令 + 全量分类清单 */
+export function getSkillsCheatsheet() {
+  return fetch('/api/skills/cheatsheet').then(r => r.text())
 }
 export function openSkill(payload) {
   return request('/api/skill/open', { method: 'POST', body: JSON.stringify(payload) })
@@ -275,6 +287,26 @@ export function generateWeeklyDoc(week_start) {
   return request('/api/weekly/doc/generate', { method: 'POST', body: JSON.stringify({ week_start }) })
 }
 
+// ---------- 统建架构文档站 ----------
+export function getDocsiteInfo() {
+  return request('/api/docsite/info')
+}
+export function buildDocsite(payload = {}) {
+  return request('/api/docsite/build', { method: 'POST', body: JSON.stringify(payload) })
+}
+export function getDocsiteDiagrams() {
+  return request('/api/docsite/diagrams')
+}
+
+// ---------- Archify / 可视化中心 ----------
+export function listArchifyDiagrams() {
+  return request('/api/visuals/scan?type=archify')
+}
+export function scanVisuals(type = '') {
+  const q = type ? `?type_filter=${encodeURIComponent(type)}` : ''
+  return request(`/api/visuals/scan${q}`)
+}
+
 // ---------- 日报 ----------
 export function listDailyDates() {
   return request('/api/daily/dates')
@@ -284,4 +316,66 @@ export function getDailyReport(date) {
 }
 export function runDailyDigest() {
   return request('/api/daily-report/run', { method: 'POST' })
+}
+
+// ---------- 轻推消息沉淀 ----------
+export function listSediment() {
+  return request('/api/sediment/list')
+}
+export function getSediment(date) {
+  return request(`/api/sediment/get?date=${encodeURIComponent(date)}`)
+}
+export function runSediment(date = '') {
+  return request('/api/sediment/run', { method: 'POST', body: JSON.stringify({ date }) })
+}
+export function getSedimentData(date) {
+  return request(`/api/sediment/data?date=${encodeURIComponent(date)}`)
+}
+
+// ---------- 自动化中台 (agent-autoloop) ----------
+// 官方 SKILL.md:「这里没有网页…读 GET /v1/state, 密钥是 config.json 的 owner」。
+// owner 密钥只在后端用, 这层只是转发。
+export function getAutoloopState() {
+  return request('/api/autoloop/state')
+}
+export function answerAutoloopCard(card, choice) {
+  return request('/api/autoloop/answer', { method: 'POST', body: JSON.stringify({ card, choice }) })
+}
+export function resolveAutoloopCard(card, reason) {
+  return request('/api/autoloop/resolve', { method: 'POST', body: JSON.stringify({ card, reason }) })
+}
+export function controlAutoloopRule(name, action) {
+  return request('/api/autoloop/rule', { method: 'POST', body: JSON.stringify({ name, action }) })
+}
+export function runAutoloopDoctor() {
+  return request('/api/autoloop/doctor')
+}
+
+// ---------- 找人通讯录 (从轻推消息记录挖「这类问题该找谁」) ----------
+export function getContacts() {
+  return request('/api/contacts')
+}
+export function searchContacts(q) {
+  return request(`/api/contacts/search?q=${encodeURIComponent(q || '')}`)
+}
+export function overrideContact(category, name, action, note = '') {
+  return request('/api/contacts/override', {
+    method: 'POST',
+    body: JSON.stringify({ category, name, action, note })
+  })
+}
+export function rebuildContacts() {
+  return request('/api/contacts/rebuild', { method: 'POST', body: JSON.stringify({}) })
+}
+
+// ---------- 服务扫描 (monorepo 子包入口自动发现) ----------
+export function scanServices(only = '') {
+  const q = only ? `?only=${encodeURIComponent(only)}` : ''
+  return request(`/api/services/scan${q}`)
+}
+export function applyScannedServices(projectId, services) {
+  return request('/api/services/apply', {
+    method: 'POST',
+    body: JSON.stringify({ projectId, services })
+  })
 }

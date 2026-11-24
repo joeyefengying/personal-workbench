@@ -19,9 +19,11 @@ const menuGroups = [
   {
     label: '能力',
     items: [
-      { key: '/skills', icon: '🧩', label: 'Skill 能力' },
+      { key: '/skills', icon: '🧩', label: 'Skill 目录' },
       { key: '/projects', icon: '🗂️', label: '应用与项目' },
+      { key: '/contacts', icon: '📇', label: '找人通讯录' },
       { key: '/automation', icon: '🔄', label: '自动化任务' },
+      { key: '/autoloop', icon: '🤖', label: '自动化中台' },
     ],
   },
   {
@@ -30,6 +32,8 @@ const menuGroups = [
       { key: '/qingtui', icon: '💬', label: '轻推工作' },
       { key: '/wiki', icon: '📚', label: '知识库' },
       { key: '/reports', icon: '📋', label: '报告中心' },
+      { key: '/archsite', icon: '🏛️', label: '统建架构站' },
+      { key: '/archify', icon: '🧠', label: '可视化中心' },
     ],
   },
   {

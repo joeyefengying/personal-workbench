@@ -485,9 +485,9 @@ onMounted(load)
   background: rgba(255, 255, 255, 0.2);
 }
 
+/* 关闭按钮的位置和命中区已由全局 styles/theme.css 的 Modal 段统一
+   （top 16 / right 20 / 32×32），这里只管颜色，别再单独调位置 */
 .wb-log-modal :deep(.ant-modal-close) {
-  top: 16px;
-  inset-inline-end: 18px;
   color: var(--wb-text-tertiary);
 }
 </style>

@@ -1,4 +1,5 @@
 {
+  "_comment": "services[].kind 语义: web=有端口可开页面 / app=本地应用(Electron/open) / api=后端接口 / static=已构建静态站点(零进程, 挂 /site/<id>/) / cli=一次性命令。dir 为相对项目根的目录, 也可用 path 写绝对路径。",
   "categories": [
     {
       "key": "workbench",
@@ -10,22 +11,163 @@
           "name": "低码工作台",
           "path": "~/Downloads/project/cisdigital/low-code",
           "desc": "低代码平台逆向工程: 页面脚本浏览/AI讲解/宏观关联/单据注册表/一键拉取/多应用管理",
-          "runDir": "~/Downloads/project/cisdigital/low-code/workbench/backend",
-          "cmd": "{python} main.py",
-          "url": "http://127.0.0.1:8787",
-          "port": 8787,
-          "type": "web"
+          "type": "web",
+          "services": [
+            {
+              "id": "low-code-api",
+              "name": "工作台后端",
+              "kind": "web",
+              "group": "核心",
+              "dir": "workbench/backend",
+              "cmd": "{python} main.py",
+              "port": 8787,
+              "url": "http://127.0.0.1:8787",
+              "desc": "FastAPI 后端: 页面/单据/关联图 API"
+            },
+            {
+              "id": "low-code-web",
+              "name": "工作台前端",
+              "kind": "web",
+              "group": "核心",
+              "dir": "workbench/frontend",
+              "cmd": "npm run dev -- --port 8790",
+              "port": 8790,
+              "url": "http://127.0.0.1:8790",
+              "desc": "Vite dev server (避开 5173 冲突)"
+            },
+            {
+              "id": "low-code-web-dist",
+              "name": "工作台前端 (已构建)",
+              "kind": "static",
+              "group": "核心",
+              "dir": "workbench/frontend/dist",
+              "servePort": 8791,
+              "desc": "前端构建产物 (Vite base=/, 需独立端口)"
+            }
+          ]
+        },
+        {
+          "id": "lcdp-diff",
+          "name": "LCDP Diff 低开对比",
+          "path": "~/Downloads/project/mine/lcdp-diff",
+          "desc": "低代码双环境对比工具 (Electron + Vue3 + Monaco): 页面 / 脚本 / 接口差异比对, 自带完整文档站",
+          "type": "web",
+          "services": [
+            {
+              "id": "lcdp-diff-app",
+              "name": "桌面应用",
+              "kind": "app",
+              "group": "产品",
+              "cmd": "npm run dev",
+              "desc": "Electron 客户端 (开发模式, 无端口, 起进程即出窗口)"
+            },
+            {
+              "id": "lcdp-diff-docs",
+              "name": "文档站",
+              "kind": "static",
+              "group": "文档",
+              "dir": "docs/.vitepress/dist",
+              "servePort": 5181,
+              "desc": "已构建的 VitePress 文档站（使用指南 / 平台逆向 / 设计规范 / 版本记录）"
+            },
+            {
+              "id": "lcdp-diff-docs-dev",
+              "name": "文档站 (热更)",
+              "kind": "web",
+              "group": "文档",
+              "dir": "docs",
+              "cmd": "npm run docs:dev -- --port 5180",
+              "port": 5180,
+              "url": "http://localhost:5180",
+              "desc": "VitePress dev server, 改 md 即时刷新 (注意: VitePress 只绑 IPv6 localhost, 必须用 localhost 而非 127.0.0.1)"
+            },
+            {
+              "id": "lcdp-diff-manual",
+              "name": "构建产品手册",
+              "kind": "cli",
+              "group": "构建",
+              "cmd": "npm run manual",
+              "desc": "生成可外发的手册产物 (跑完看日志)"
+            }
+          ]
+        },
+        {
+          "id": "dws-docs",
+          "name": "统建架构文档站",
+          "path": "~/Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/统建架构文档站",
+          "desc": "五矿统建财务管控 581 页架构文档站: 生成器 gen_docs.py + VitePress, 工作台 /docsite 也挂同一份产物",
+          "type": "web",
+          "services": [
+            {
+              "id": "dws-site",
+              "name": "文档站",
+              "kind": "static",
+              "group": "站点",
+              "dir": "docs/.vitepress/dist",
+              "openUrl": "/docsite/",
+              "desc": "已构建产物 581 页, 零进程直开 (与工作台 /docsite 同一份, 那里带正确的 base 前缀)"
+            },
+            {
+              "id": "dws-preview",
+              "name": "预览服务",
+              "kind": "web",
+              "group": "站点",
+              "dir": ".",
+              "cmd": "node ./node_modules/vitepress/bin/vitepress.js preview docs --port 5199",
+              "port": 5199,
+              "url": "http://localhost:5199/docsite/",
+              "desc": "VitePress preview (带正确的 base 前缀)"
+            },
+            {
+              "id": "dws-build",
+              "name": "重新生成并构建",
+              "kind": "cli",
+              "group": "构建",
+              "dir": ".",
+              "cmd": "python3 gen_docs.py && node ./node_modules/vitepress/bin/vitepress.js build docs",
+              "desc": "数据层 -> 页面 -> 静态站 (约 1-2 分钟), 跑完看日志"
+            }
+          ]
         },
         {
           "id": "ones-defect",
           "name": "ONES 缺陷修复工作台",
           "path": "~/Downloads/project/cisdigital/_ones-defect-wf",
           "desc": "ONES 缺陷修复审批台 (FastAPI + Vue3/AntDV), 本地 Web 审批",
-          "runDir": "~/Downloads/project/cisdigital/_ones-defect-wf",
-          "cmd": "{python} server.py",
-          "url": "http://127.0.0.1:8000",
-          "port": 8000,
-          "type": "web"
+          "type": "web",
+          "services": [
+            {
+              "id": "ones-defect-api",
+              "name": "审批台后端",
+              "kind": "api",
+              "group": "核心",
+              "dir": ".",
+              "cmd": "{python} server.py",
+              "port": 8000,
+              "url": "http://127.0.0.1:8000",
+              "desc": "FastAPI 后端 (前端 dev 依赖它)"
+            },
+            {
+              "id": "ones-defect-web",
+              "name": "审批台前端 (热更)",
+              "kind": "web",
+              "group": "核心",
+              "dir": "frontend",
+              "cmd": "npm run dev",
+              "port": 3001,
+              "url": "http://127.0.0.1:3001",
+              "desc": "Vite dev server, /api 代理到 8000"
+            },
+            {
+              "id": "ones-defect-web-dist",
+              "name": "审批台前端 (已构建)",
+              "kind": "static",
+              "group": "核心",
+              "dir": "frontend/dist",
+              "servePort": 8793,
+              "desc": "前端构建产物 (需审批台后端在跑)"
+            }
+          ]
         }
       ]
     },
@@ -39,21 +181,50 @@
           "name": "财务前端 fs",
           "path": "~/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs",
           "desc": "财务系统前端工程 (Vue3 + Vite), 含 docs 详设",
-          "runDir": "~/Downloads/project/cisdigital/fe-minmetals-fm-fis-fs",
-          "cmd": "npm run dev",
-          "url": "http://localhost:5173",
-          "port": 5173,
-          "type": "web"
+          "type": "web",
+          "services": [
+            {
+              "id": "fs-front-dev",
+              "name": "开发服务 (dev)",
+              "kind": "web",
+              "group": "运行",
+              "dir": ".",
+              "cmd": "npm run dev",
+              "port": 5173,
+              "url": "http://localhost:5173",
+              "desc": ".env.dev 环境, 起后自动开浏览器"
+            },
+            {
+              "id": "fs-front-pet",
+              "name": "开发服务 (pet)",
+              "kind": "web",
+              "group": "运行",
+              "dir": ".",
+              "cmd": "npm run dev:pet -- --port 5174",
+              "port": 5174,
+              "url": "http://localhost:5174",
+              "desc": ".env.pet 环境 (与 dev 同端口, 已错开为 5174)"
+            },
+            {
+              "id": "fs-front-dist",
+              "name": "构建产物",
+              "kind": "static",
+              "group": "产物",
+              "dir": "dist",
+              "servePort": 8792,
+              "desc": "dist 静态产物 (Vite base=/, 需独立端口)"
+            }
+          ]
         },
         {
           "id": "arch-nav",
           "name": "财务架构图导航",
           "path": "~/Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/1. 财务系统/00_架构图导航",
           "desc": "财务系统架构图导航 (HTML静态入口)",
+          "type": "doc",
           "cmd": "open {path}",
-          "url": "",
           "port": 0,
-          "type": "doc"
+          "url": ""
         }
       ]
     },
@@ -67,27 +238,47 @@
           "name": "交易策略系统 v2",
           "path": "~/Downloads/project/mine/trading-strategy-system",
           "desc": "Nuxt/Vite + Fastify + freqtrade A股回测",
-          "words": [
-            "web",
-            "api"
-          ],
-          "children": [
+          "type": "web",
+          "services": [
             {
               "id": "tws-web",
               "name": "web 前端",
+              "kind": "web",
+              "group": "应用",
               "dir": "apps/web",
               "cmd": "npm run dev",
               "port": 8750,
-              "url": "http://127.0.0.1:8750"
+              "url": "http://127.0.0.1:8750",
+              "desc": "Nuxt / Vite 前端"
             },
             {
               "id": "tws-api",
               "name": "api 后端",
+              "kind": "api",
+              "group": "应用",
               "dir": "apps/api",
               "cmd": "npm run dev",
               "port": 8751,
               "url": "http://127.0.0.1:8751",
-              "api": true
+              "desc": "Fastify 接口服务"
+            },
+            {
+              "id": "tws-db",
+              "name": "数据库 (docker)",
+              "kind": "cli",
+              "group": "依赖",
+              "dir": ".",
+              "cmd": "docker compose up -d postgres redis",
+              "desc": "拉起 postgres + redis 容器 (一次性)"
+            },
+            {
+              "id": "trading-strategy-web-dist",
+              "name": "前端产物 (静态站)",
+              "kind": "static",
+              "desc": "扫描发现: apps/web/dist",
+              "group": "",
+              "staticDir": "apps/web/dist",
+              "servePort": 8791
             }
           ]
         },
@@ -110,7 +301,20 @@
           "name": "五矿一企一屏",
           "path": "~/Downloads/project/mine/jw-deep-water",
           "desc": "五矿矿业一企一屏项目",
-          "type": "web"
+          "type": "web",
+          "services": [
+            {
+              "id": "jw-deep-jw-main-dev",
+              "name": "橘丸数据分析系统 (前端)",
+              "kind": "web",
+              "desc": "扫描发现: ",
+              "group": "",
+              "dir": "packages/main",
+              "port": 80,
+              "cmd": "vite",
+              "note": "依赖未安装: 先执行 pnpm install / 端口 80 < 1024, 普通用户无权限绑定 (需 root 或改端口)"
+            }
+          ]
         }
       ]
     },
@@ -124,11 +328,20 @@
           "name": "知识库仪表盘",
           "path": "~/Downloads/project/mine/wiki-dashboard",
           "desc": "个人知识库 (llm-wiki) 仪表盘: 知识量统计/素材摄入/近期更新/高频标签/核心概念/孤立页",
-          "runDir": "~/Downloads/project/mine/wiki-dashboard/backend",
-          "cmd": "{python} server.py",
-          "url": "http://127.0.0.1:8895",
-          "port": 8895,
-          "type": "web"
+          "type": "web",
+          "services": [
+            {
+              "id": "wiki-dashboard-api",
+              "name": "仪表盘服务",
+              "kind": "web",
+              "group": "核心",
+              "dir": "backend",
+              "cmd": "{python} server.py",
+              "port": 8895,
+              "url": "http://127.0.0.1:8895",
+              "desc": "FastAPI: 知识量统计 / 图谱查询"
+            }
+          ]
         }
       ]
     },
@@ -142,10 +355,6 @@
           "name": "绩效考核汇报",
           "path": "~/Downloads/cisdi-work/绩效",
           "desc": "每周五自动采集工作轨迹(轻推聊天+Git提交+ONES缺陷)→周报归档→月度自动汇总→辅助撰写绩效考核简述",
-          "runDir": "~/Downloads/cisdi-work/绩效",
-          "cmd": "",
-          "url": "",
-          "port": 0,
           "type": "doc"
         }
       ]
@@ -160,10 +369,6 @@
           "name": "自我进化系统",
           "path": "~/.hermes/scripts/evolve",
           "desc": "Hermes 自主进化循环: 微信发「开始自我进化」启动→扫描项目/cron/skill→发现并修复问题→沉淀学习→推送报告",
-          "runDir": "~/.hermes/scripts/evolve",
-          "cmd": "",
-          "url": "",
-          "port": 0,
           "type": "doc"
         },
         {
@@ -171,10 +376,6 @@
           "name": "Second Brain 日结",
           "path": "~/.hermes/scripts",
           "desc": "每日23:50自动采集本机文件活动(mdfind)→AI回顾生成日记→扫描笔记/项目/cisdi-work/mine",
-          "runDir": "~/.hermes/scripts",
-          "cmd": "",
-          "url": "",
-          "port": 0,
           "type": "doc"
         },
         {
@@ -182,21 +383,24 @@
           "name": "LCDP 版本监控",
           "path": "~/Downloads/project/cisdigital/low-code/scripts",
           "desc": "低代码平台版本监控: 每日9点汇总+多应用拉取(9/12/18/22点)+平台健康巡检(8:30)",
-          "runDir": "~/Downloads/project/cisdigital/low-code/scripts",
-          "cmd": "",
-          "url": "",
-          "port": 0,
-          "type": "doc"
+          "type": "doc",
+          "services": [
+            {
+              "id": "lcdp-monitor-run",
+              "name": "立即跑一次版本监控",
+              "kind": "cli",
+              "group": "手动触发",
+              "dir": ".",
+              "cmd": "{python} lcdp_version_monitor.py",
+              "desc": "抓取当前平台页面变更并与快照比对 (跑完看日志)"
+            }
+          ]
         },
         {
           "id": "qingtui-capture",
           "name": "轻推 API 抓取",
           "path": "~/Downloads/project/mine/qingtui-api-capture",
           "desc": "轻推Electron CDP网络抓包+app.asar逆向签名算法+API client(独立调用不需要轻推App)",
-          "runDir": "~/Downloads/project/mine/qingtui-api-capture",
-          "cmd": "",
-          "url": "",
-          "port": 0,
           "type": "doc"
         }
       ]

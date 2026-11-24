@@ -21,4 +21,9 @@ backend/timeline/file_snapshot.json
 backend/performance/reports/
 # Smart todo runtime database
 backend/qingtui_data/todo_db.sqlite3
+# 联系人索引 = 同事真实姓名/account_id/关系权重（个人数据，禁止入仓）
+backend/contacts/
+# 运行期缓存/状态（非源码）
+backend/skill_usage_cache.json
+backend/qingtui_data/*_state.json
 backend/node_modules/

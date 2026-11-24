@@ -2,25 +2,38 @@
 """Personal Workbench backend - 个人项目工作台后端
 聚合个人自研项目的清单 / git 状态 / 一键启动停止
 """
+import http.client
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import PlainTextResponse
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
 CONFIG = ROOT / "apps.json"
 FRONTEND_DIST = ROOT.parent / "frontend" / "dist"
+
+# ── 统建架构文档站 (VitePress) ──────────────────────────────────────
+# 源站与构建产物都在笔记目录; 工作台直接 StaticFiles 挂 /docsite, 零额外进程。
+DOCSITE_ROOT = (HOME / "Downloads" / "笔记" / "笔记" / "项目记录" / "赛迪"
+                / "19. 五矿统建系统" / "统建架构文档站")
+DOCSITE_DIST = DOCSITE_ROOT / "docs" / ".vitepress" / "dist"
+DOCSITE_URL = "/docsite/"
 # 选一个真正装了 fastapi/uvicorn 的 python3, 避免 shutil.which 解析到无依赖的 /usr/bin/python3
 PY_CANDIDATES = [
     "/usr/local/bin/python3",
@@ -73,6 +86,173 @@ def _is_active(port: int) -> bool:
     except Exception:
         return False
 
+
+def _http_ok(port: int, path: str = "/", timeout: float = 3.0) -> bool:
+    """★ "端口在听" ≠ "能服务"。用**裸 socket** 发一个 HTTP GET 来确认。
+
+    静态服务器进程可能活着、端口也在 LISTEN, 却对请求完全不作答(例如它的
+    输出管道随父后端一起断了)。此时只用 lsof 判断就会显示"运行中", 而用户
+    点开是白页 —— 正是这个误导。所以对静态站必须真发一个 HTTP 请求确认。
+
+    ★ 为什么不用 urllib.request.urlopen:
+      urlopen 走的是"全局 opener + 环境变量/系统代理"链路。macOS 的系统代理由
+      SystemConfiguration 提供(_scproxy), **长跑进程里这份设置会被缓存/污染**:
+      本机实测 —— 后端起 5 天后, 站点明明健康(LISTEN + curl 200 + 新进程 urlopen
+      200), 后端内的 urlopen 却一路失败, 于是每次都判"未就绪", 12 秒后把好端端
+      的静态服务器杀掉并报"启动失败"; 而同一时刻新建一个后端则 0.6 秒就绪。
+      机器上深信服云桌面的 dvc-manageproxy 会往系统代理里注入配置, 正是污染源。
+      对 127.0.0.1 的健康探测**永远不该经过代理**, 裸 socket 是这里唯一正确的做法。
+
+    只对 static 类用: web 类(dev server)对 / 的响应不稳定, 用 HTTP 探测会
+    误判成"已停止"。
+    """
+    if not port:
+        return False
+    buf = b""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(
+                ("GET %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n"
+                 "User-Agent: workbench-health\r\nConnection: close\r\n\r\n"
+                 % (path, port)).encode("ascii", "ignore"))
+            # ★ 必须把响应读完再关闭。
+            #   只读状态行就 close, 服务端还在往外写整页 index.html(17KB+),
+            #   它那边会抛 BrokenPipeError 并把 traceback 打进日志 ——
+            #   而这个日志正是工作台日志面板展示给用户的内容, 看上去像故障。
+            while len(buf) < 524288:
+                try:
+                    chunk = s.recv(65536)
+                except socket.timeout:
+                    break          # 状态行已到手即可判活, 不必等完
+                if not chunk:
+                    break
+                buf += chunk
+    except Exception:
+        return False
+    if not buf.startswith(b"HTTP/"):
+        return False
+    try:
+        code = int(buf.split(b" ", 2)[1])
+    except Exception:
+        return False
+    return 200 <= code < 400
+
+
+def _port_listener_pid(port: int) -> int:
+    """拿到占用某端口(LISTEN)的 pid, 没有则 0"""
+    if not port:
+        return 0
+    try:
+        s = subprocess.run(
+            ["lsof", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=5)
+        out = s.stdout.strip().splitlines()
+        return int(out[0]) if out else 0
+    except Exception:
+        return 0
+
+
+def _is_our_site_server(pid: int) -> bool:
+    """确认某 pid 是本工作台拉起的静态服务器 (只杀自己拉起来的, 不碰别人的进程)
+
+    注意 ROOT 是 backend/ 目录本身, 别拼成 backend/backend。
+    """
+    if not pid:
+        return False
+    try:
+        s = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                           capture_output=True, text=True, timeout=5)
+        cmdline = s.stdout.strip()
+        return bool(cmdline) and str(SITE_SERVER) in cmdline
+    except Exception:
+        return False
+
+
+def _site_is_stale(port: int, probes: int = 3, gap: float = 0.6,
+                   timeout: float = 4.0) -> bool:
+    """连续多次探不到响应才算"僵死"。
+
+    ★ 单次探测失败绝不足以判死: 机器正忙(比如在跑全盘扫描)时, 一个健康的
+    服务器也可能 3 秒内没答上来。早先按单次结果就把它杀掉, 结果把一个好好的
+    文档站毙了, 而且没验证替代进程是否真的起来 —— 于是服务直接消失。
+    """
+    if not port:
+        return False
+    for _ in range(max(1, probes)):
+        if _http_ok(port, timeout=timeout):
+            return False
+        time.sleep(gap)
+    return True
+
+
+def _free_stale_site_port(port: int) -> bool:
+    """端口被"自己的静态服务器"占着却不作答 -> 清掉它, 让调用方重新拉起。
+
+    三重保险: ① 连续多次探不到才算僵死 ② 只杀本工作台 site_server.py 的进程
+    ③ 杀之前再确认一次, 避免误伤刚好慢了一拍的健康服务。
+
+    返回是否做过清理。
+    """
+    pid = _port_listener_pid(port)
+    if not pid or not _is_our_site_server(pid):
+        return False
+    if not _site_is_stale(port):
+        return False
+    if _http_ok(port, timeout=6.0):        # 最后再给一次机会
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(24):
+            time.sleep(0.25)
+            if _port_listener_pid(port) == 0:
+                return True
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.5)
+        return True
+    except Exception:
+        return False
+
+
+def _kill_port_owner(port: int, expect_paths: list[str]) -> bool:
+    """只杀"能归属到本项目"的端口占用者。
+
+    取代早先的 `pkill -f ":<port>"` —— 那种按端口字符串全局匹配的写法会误杀
+    命令行里恰好含 `:<port>` 的其他进程, 太危险。这里要求命中进程的命令行
+    里出现项目路径(或本工作台的 site_server.py), 归属不上就不动。
+    """
+    pid = _port_listener_pid(port)
+    if not pid:
+        return False
+    try:
+        s = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                           capture_output=True, text=True, timeout=5)
+        cmdline = s.stdout.strip()
+    except Exception:
+        return False
+    if not cmdline:
+        return False
+    owns = str(SITE_SERVER) in cmdline or any(
+        p and p in cmdline for p in expect_paths)
+    if not owns:
+        return False
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            return False
+    for _ in range(20):
+        time.sleep(0.25)
+        if _port_listener_pid(port) == 0:
+            return True
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:
+        pass
+    return True
+
 def _git_info(path: Path) -> dict:
     git_dir = path / ".git"
     if not git_dir.exists():
@@ -94,10 +274,149 @@ def _git_info(path: Path) -> dict:
 def _expand_cmd(cmd: str, run_dir: Path, path: Path) -> str:
     return cmd.replace("{python}", PYTHON).replace("{path}", str(path))
 
+# ---------------------------------------------------------------
+# 服务模型 (项目 -> 多个可独立启动的服务)
+# 一个项目往往同时有: 桌面客户端 / 后端接口 / 已构建的文档站 / 热更dev server ...
+# kind 语义:
+#   web    有端口, 起进程后等端口就绪 -> 可打开页面
+#   app    本地应用 (Electron / open 命令), 无端口, 起进程即用
+#   api    后端接口服务, 有端口, 但不自动开浏览器
+#   static 已有构建产物的站点。两种挂载模式自动选择 (见 _static_mode):
+#            inline -> 零进程挂 /site/<id>/  (站点 base 与挂载前缀兼容时)
+#            port   -> 起内置极小静态服务器挂独立端口根路径 (base='/' 的站点,
+#                      因为子路径挂载会让它的客户端路由 404)
+#   cli    一次性命令 (构建 / 同步), 跑完看日志
+# ---------------------------------------------------------------
+SERVICE_KINDS = ("web", "app", "api", "static", "cli")
+SITE_SERVER = ROOT / "site_server.py"
+# 站点是否能在子路径下正常跑: 只看首屏 HTML 里有没有根绝对路径引用。
+_ABS_REF_PROBE = re.compile(rb'(?:href|src)="/(?!/)')
+
+
+def _static_mode(root: Path, want_port: bool) -> str:
+    """决定 static 服务的挂载模式。
+    返回 'port' (需要独立端口) 或 'inline' (零进程子路径挂载)。
+    判据: index.html 里若有 href="/..." / src="/..."(根绝对路径) 这种引用, 说明站点
+    是按 base='/' 构建的 —— 子路径挂载时它的客户端路由 base 不匹配, 站内跳转必 404,
+    必须走独立端口; 否则可以在子路径下正常低开。
+    """
+    if want_port:
+        return "port"
+    idx = root / "index.html"
+    if not idx.is_file():
+        return "port"
+    try:
+        head = idx.read_bytes()[:200000]
+    except Exception:
+        return "port"
+    return "port" if _ABS_REF_PROBE.search(head) else "inline"
+
+
+def _raw_services(proj: dict) -> list:
+    """把各代配置格式归一成 services 列表 (不做路径解析)。
+    - 新格式: proj["services"]
+    - 旧格式 A: proj["cmd"] -> 合成一条主服务
+    - 旧格式 B: proj["children"] -> 每条一个服务
+    """
+    out = list(proj.get("services") or [])
+    if not out and proj.get("cmd"):
+        out.append({
+            "id": proj["id"],
+            "name": "主服务",
+            "kind": "web" if proj.get("port") else "app",
+            "desc": proj.get("desc", ""),
+            "cmd": proj["cmd"],
+            "port": proj.get("port", 0),
+            "url": proj.get("url", ""),
+            # 旧格式的 runDir 是绝对/带~路径, 用 path 键承载
+            "path": proj.get("runDir") or proj.get("path", ""),
+        })
+    for c in (proj.get("children") or []):
+        c = dict(c)
+        c.setdefault("kind", "api" if c.get("api") else "web")
+        out.append(c)
+    return out
+
+
+def _resolve_service_dir(svc: dict, proj_path: Path) -> Path:
+    """服务工作目录: 绝对 path 优先 -> 相对项目根的 dir -> 项目根"""
+    if svc.get("path"):
+        return _resolve(svc["path"])
+    d = (svc.get("dir") or "").strip("/")
+    if d:
+        return proj_path / d
+    return proj_path
+
+
+def _pid_alive(sid: str) -> bool:
+    p = _procs.get(sid)
+    return bool(p and p.poll() is None)
+
+
+def _build_service(svc: dict, proj_path: Path) -> dict:
+    run_dir = _resolve_service_dir(svc, proj_path)
+    port = int(svc.get("port") or 0)
+    cmd = svc.get("cmd") or ""
+    kind = svc.get("kind") or ("web" if port else ("app" if cmd else "static"))
+    if kind not in SERVICE_KINDS:
+        kind = "web"
+    s = {
+        "id": svc["id"],
+        "name": svc.get("name") or svc["id"],
+        "kind": kind,
+        "desc": svc.get("desc", ""),
+        "group": svc.get("group", ""),
+        "runDir": str(run_dir),
+        "dirExists": run_dir.is_dir(),
+        "projectPath": str(proj_path),
+        "cmd": cmd,
+        "port": port,
+        "url": svc.get("url", "") or ("http://127.0.0.1:%d" % port if port else ""),
+        # 可选: 覆盖"打开"按钮的真实地址 (如静态站产物其实挂在别处)
+        "openUrl": svc.get("openUrl", ""),
+        # 扫描/人工留下的警示 (如"依赖未安装"、"端口<1024需 root")
+        "note": svc.get("note", ""),
+        # 无端口时隐藏命令行按钮的开关 (如 docs 热更 dev server 需要有端口)
+        "canStart": bool(cmd) and kind != "static",
+    }
+    if kind == "static":
+        sd = _resolve(svc["staticDir"]) if svc.get("staticDir") else run_dir
+        s["staticDir"] = str(sd)
+        s["ready"] = (sd / "index.html").exists()
+        has_open = bool(svc.get("openUrl"))
+        mode = ("inline" if has_open
+                else _static_mode(sd, bool(svc.get("forcePort")))) if s["ready"] else "inline"
+        s["mountMode"] = mode
+        if mode == "port":
+            # 需要独立端口: 用内置极小静态服务器 (支持 cleanUrls), 命令由后端补全
+            p = int(svc.get("servePort") or 0)
+            s["port"] = p
+            s["url"] = "http://127.0.0.1:%d/" % p if p else ""
+            s["cmd"] = '{python} "%s" "%s" %d' % (SITE_SERVER, sd, p) if p else ""
+            s["canStart"] = bool(p)
+            s["servePort"] = p
+            # ★ 用真实 HTTP 响应判活, 不用 lsof:
+            #   进程活着 + 端口在听, 但对请求不作答的情况真实存在(输出管道断裂),
+            #   那时 lsof 会说"运行中", 用户点开却是白页。
+            listening = _is_active(p)
+            healthy = _http_ok(p) if listening else False
+            s["active"] = healthy
+            s["health"] = "ok" if healthy else ("no-response" if listening else "down")
+        else:
+            # 零进程: 直接挂 /site/<id>/  (显式声明 openUrl 时以它为准)
+            s["siteUrl"] = "/site/%s/" % svc["id"]
+            s["active"] = s["ready"]
+            s["canStart"] = False
+    else:
+        s["active"] = _is_active(port) if port else _pid_alive(svc["id"])
+    # 统一"打开地址": 显式 openUrl > 零进程挂载点 > 服务自身 url
+    s["openTarget"] = s.get("openUrl") or s.get("siteUrl") or s.get("url") or ""
+    return s
+
+
 def _build_project(proj: dict) -> dict:
     path = _resolve(proj.get("path", ""))
-    run_dir = _resolve(proj.get("runDir", proj.get("path", "")))
-    sessions = _load_proj_sessions()
+    services = [_build_service(s, path) for s in _raw_services(proj)]
     p = {
         "id": proj["id"],
         "name": proj["name"],
@@ -105,18 +424,24 @@ def _build_project(proj: dict) -> dict:
         "desc": proj.get("desc", ""),
         "type": proj.get("type", "web"),
         "git": _git_info(path),
-        "hasSession": proj["id"] in sessions,
+        "hasSession": proj["id"] in _load_proj_sessions(),
+        "services": services,
+        "serviceCount": len(services),
+        "activeCount": sum(1 for s in services if s["active"]),
     }
-    port = proj.get("port", 0)
-    cmd = proj.get("cmd", "")
-    if cmd:
-        p["cmd"] = cmd
-        p["runDir"] = str(run_dir)
-        p["port"] = port
-        p["url"] = proj.get("url", "http://127.0.0.1:%d" % port) if port else ""
-        p["active"] = _is_active(port) if port else False
-    if "children" in proj:
-        p["children"] = [_build_project(c) for c in proj["children"]]
+    p["active"] = p["activeCount"] > 0
+    # 卡片级快捷入口: 主服务(第一条可启动的) + 文档站(static)
+    main = next((s for s in services if s.get("canStart")), None) or (services[0] if services else None)
+    doc = next((s for s in services if s["kind"] == "static"), None)
+    if main:
+        p["cmd"] = main["cmd"]
+        p["runDir"] = main["runDir"]
+        p["port"] = main["port"]
+        p["url"] = main["url"]
+        p["active"] = main["active"]
+    elif doc:
+        p["url"] = doc["siteUrl"]
+        p["active"] = doc["active"]
     return p
 
 def _load_config() -> dict:
@@ -130,15 +455,58 @@ def _load_config() -> dict:
     return {"categories": cats}
 
 # ---------------------------------------------------------------
-# Skill 能力墙 — 扫描本机两套 skill 库 (Hermes + Claude skills)
+# Skill 目录 — 递归扫描三套 skill 库（我的技能 / Hermes 自带 / Claude 技能）
+# 每条给出：用途、触发词、分类、脚本数、常用命令（可一键复制 / 导出速查表）
 # ---------------------------------------------------------------
 SKILL_ROOTS = {
     "hermes": [Path.home() / ".hermes" / "skills"],
+    "builtin": [Path.home() / ".hermes" / "hermes-agent" / "skills"],
     "claude": [Path.home() / "Downloads" / "笔记" / "笔记" / ".claude" / "skills"],
 }
+SKILL_SOURCE_LABEL = {"hermes": "我的技能", "builtin": "Hermes 自带", "claude": "Claude 技能"}
+SKILL_CATEGORY_LABEL = {
+    "(根目录)": "单文件技能",
+    "autonomous-ai-agents": "Agent 自动化",
+    "creator": "技能工程",
+    "creative": "创意设计",
+    "data": "数据与报表",
+    "diagramming": "图表绘制",
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "graphify": "知识图谱",
+    "mlops": "模型运维",
+    "openclaw-imports": "导入技能",
+    "research": "研究检索",
+    "software-development": "软件开发",
+    "workflows": "工作流",
+    "media": "音视频",
+}
+SKILL_SKIP_DIRS = {".archive", ".curator_backups", ".hub", ".git", "node_modules", "__pycache__"}
+SKILL_COMMANDS_FILE = ROOT / "skill_commands.json"
+
+
+def _grab_front(front: str, key: str) -> str:
+    """frontmatter 取值，兼容单行 / 管道块(|) / 折叠块(>)"""
+    blk = re.search(rf"^{key}:[ \t]*[|>][-+]?[ \t]*\n((?:[ \t]+\S.*\n|[ \t]*\n)+)", front, re.M)
+    if blk:
+        return " ".join(l.strip() for l in blk.group(1).splitlines() if l.strip())
+    one = re.search(rf"^{key}:[ \t]*(.+)$", front, re.M)
+    if one:
+        return one.group(1).strip().strip('"').strip("'")
+    return ""
+
+
+def _extract_keywords(front: str, body: str) -> list:
+    """抽「触发词：a、b、c」里的关键词，最多 8 个"""
+    m = re.search(r"触发词[：:][ \t]*([^\n。]+)", front + "\n" + body[:1500])
+    if not m:
+        return []
+    parts = re.split(r"[、,，/|]", m.group(1))
+    return [k.strip() for k in parts if k.strip()][:8]
+
 
 def _parse_skill_meta(skill_dir: Path) -> dict:
-    """从 SKILL.md frontmatter 提取 name/description/version/category"""
+    """从 SKILL.md frontmatter 提取 name/description/version/keywords"""
     md = skill_dir / "SKILL.md"
     if not md.exists():
         return None
@@ -146,54 +514,379 @@ def _parse_skill_meta(skill_dir: Path) -> dict:
         text = md.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return None
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
-    meta = {"name": skill_dir.name, "description": "", "version": ""}
-    if m:
-        front = m.group(1)
-        def grab(key):
-            # 管道块:  description: |\n   行
-            blk = re.search(rf"^{key}:\s*\|[ \t]*\n((?:[ \t]+.*\n?)+)", front, re.M)
-            if blk:
-                return " ".join(l.strip() for l in blk.group(1).splitlines() if l.strip())
-            # 单行: description: value
-            mm = re.search(rf"^{key}:\s*(.+)$", front, re.M)
-            if mm:
-                return mm.group(1).strip().strip("\"'")
-            # 引号多行: description: ">... "
-            mm = re.search(rf"^{key}:\s*(\"?[>|]?)\s*\n((?:[ \t]+\S.*\n?)+)", front, re.M)
-            if mm:
-                return " ".join(l.strip() for l in mm.group(2).splitlines() if l.strip())
-            return ""
-        meta["name"] = grab("name") or skill_dir.name
-        meta["description"] = grab("description")
-        meta["version"] = grab("version")
+    meta = {"name": skill_dir.name, "description": "", "version": "", "keywords": []}
+    m = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*\n", text, re.S)
+    if not m:
+        return meta
+    front = m.group(1)
+    meta["name"] = _grab_front(front, "name") or skill_dir.name
+    meta["description"] = _grab_front(front, "description")
+    meta["version"] = _grab_front(front, "version")
+    meta["keywords"] = _extract_keywords(front, text[m.end():])
     return meta
 
+
+def _load_skill_commands() -> dict:
+    """精选常用命令（手工维护，见 backend/skill_commands.json）。key = skill slug"""
+    f = SKILL_COMMANDS_FILE
+    if not f.exists():
+        return {}
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def _scan_skills() -> list:
+    """递归扫三套库。followlinks=True 因为 Claude 库里的 lark-* 是指向 ~/.agents 的软链"""
     out = []
+    cmds = _load_skill_commands()
+    seen_real = set()
     for source, roots in SKILL_ROOTS.items():
         for root in roots:
             if not root.exists():
                 continue
-            for skill_dir in sorted(root.iterdir()):
-                if not skill_dir.is_dir() or skill_dir.name in (".archive", ".git", "node_modules"):
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+                real = os.path.realpath(dirpath)
+                if real in seen_real:          # 软链环 / 重复挂载
+                    dirnames[:] = []
                     continue
+                seen_real.add(real)
+                dirnames[:] = [d for d in dirnames
+                               if d not in SKILL_SKIP_DIRS and not d.startswith(".")]
+                if "SKILL.md" not in filenames:
+                    continue
+                skill_dir = Path(dirpath)
                 meta = _parse_skill_meta(skill_dir)
                 if not meta:
                     continue
+                rel = skill_dir.relative_to(root)
+                parts = rel.parts
+                cat = parts[0] if len(parts) > 1 else "(根目录)"
+                slug = skill_dir.name
+                n_scripts = 0
+                sdir = skill_dir / "scripts"
+                if sdir.is_dir():
+                    try:
+                        n_scripts = len([f for f in sdir.iterdir()
+                                         if f.is_file() and not f.name.startswith(".")])
+                    except Exception:
+                        n_scripts = 0
+                rdir = skill_dir / "references"
+                try:
+                    n_refs = len(list(rdir.glob("*.md"))) if rdir.is_dir() else 0
+                except Exception:
+                    n_refs = 0
+                # 精选命令只挂到「我的技能」，避免 Hermes 自带 / Claude 里同名 skill 跟着串味
+                quick = (cmds.get(slug) or []) if source == "hermes" else []
                 out.append({
                     "name": meta["name"],
-                    "slug": skill_dir.name,
-                    "description": meta["description"][:300],
+                    "slug": slug,
+                    "description": meta["description"][:400],
                     "version": meta["version"],
+                    "keywords": meta["keywords"],
                     "source": source,
+                    "source_label": SKILL_SOURCE_LABEL.get(source, source),
+                    "category": cat,
+                    "category_label": SKILL_CATEGORY_LABEL.get(cat, cat),
                     "path": str(skill_dir),
+                    "rel": str(rel),
+                    "scripts": n_scripts,
+                    "refs": n_refs,
+                    "commands": quick or [{
+                        "label": "打开交互对话（加载本 skill）",
+                        "cmd": "hermes chat --skills %s" % slug,
+                    }],
+                    "has_quick": bool(quick),
                 })
+    # 有精选命令的排最前，其次自己的技能，再按分类与名字
+    out.sort(key=lambda s: (not s["has_quick"], s["source"] != "hermes",
+                            s["category"], s["slug"]))
     return out
 
+
+# ---------------------------------------------------------------
+# Skill 使用统计 — 扫 Hermes session 历史，看每个 skill 实际被加载过几次
+# 信号：skill_view 工具成功返回体里的 {"success": true, "name": "<slug>"}
+# 分「交互会话」与「cron 自动会话」—— 交互次数才是真实常用度
+# 全量扫约 4-5s（1600+ 文件），所以按 sessions 目录指纹缓存 + 落盘
+# ---------------------------------------------------------------
+SKILL_SESSIONS_DIR = Path.home() / ".hermes" / "sessions"
+SKILL_USAGE_CACHE_FILE = ROOT / "skill_usage_cache.json"
+_SKILL_USAGE_CACHE = {"key": None, "data": {}}
+_SKILL_LOAD_RE = re.compile(r'\\"success\\":\s*true,\s*\\"name\\":\s*\\"([A-Za-z0-9_.\-]+)\\"')
+_SKILL_PLATFORM_RE = re.compile(r'"platform":\s*"([a-z_]+)"')
+
+# 「最近用过」的复合排序：次数 × 时间衰减（半衰期 30 天）× 保留降权
+# 只看次数会让「很早以前用过很多次」的 skill 长期霸榜；只看最近又会让偶发一次的上榜
+SKILL_HOT_HALF_LIFE_DAYS = 30.0
+SKILL_RESERVED_PENALTY = 0.3          # 「保留但暂不启用」默认降权系数
+SKILL_RESERVED_FILE = ROOT / "skill_reserved.json"
+
+
+def _load_skill_reserved() -> dict:
+    """保留但暂不启用的 skill：{slug: {label, note, since, penalty}}"""
+    try:
+        blob = json.loads(SKILL_RESERVED_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return {k: v for k, v in blob.items()
+            if not k.startswith("_") and isinstance(v, dict)}
+
+
+def _usage_score(v: dict, reserved_penalty: float = 1.0) -> tuple:
+    """复合评分 = 交互次数 × 0.5^(距今天数/30) × 保留降权  → (score, days)
+    只被 cron 用过的给一个很低的底（×0.15），保留可见但不参与「常用」争夺。"""
+    last = float(v.get("last") or 0)
+    if last:
+        days = max(0.0, (time.time() - last) / 86400.0)
+        decay = 0.5 ** (days / SKILL_HOT_HALF_LIFE_DAYS)
+    else:
+        days, decay = 9999.0, 0.0
+    base = v.get("interactive") or 0
+    if not base:
+        base = (v.get("count") or 0) * 0.15
+    return round(base * decay * reserved_penalty, 2), round(days, 2)
+
+
+def _sessions_key() -> tuple:
+    """session 目录指纹：文件数 + 最新 mtime + 总字节。不变就不重扫"""
+    try:
+        files = list(SKILL_SESSIONS_DIR.glob("session_*.json"))
+    except Exception:
+        return (0, 0, 0)
+    newest, total = 0.0, 0
+    for fp in files:
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        if st.st_mtime > newest:
+            newest = st.st_mtime
+        total += st.st_size
+    return (len(files), int(newest), total)
+
+
+def _write_usage_cache(key, usage):
+    try:
+        SKILL_USAGE_CACHE_FILE.write_text(
+            json.dumps({"key": list(key), "data": usage}, ensure_ascii=False),
+            encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _scan_skill_usage(force: bool = False) -> dict:
+    """{slug: {count, cron, interactive, last, last_str}}"""
+    key = _sessions_key()
+    if not force and _SKILL_USAGE_CACHE["key"] == key:
+        return _SKILL_USAGE_CACHE["data"]
+    if not force:                       # 进程刚重启：指纹没变就直接读落盘缓存
+        try:
+            blob = json.loads(SKILL_USAGE_CACHE_FILE.read_text(encoding="utf-8"))
+            if list(blob.get("key") or []) == list(key):
+                data = blob.get("data") or {}
+                _SKILL_USAGE_CACHE.update({"key": key, "data": data})
+                return data
+        except Exception:
+            pass
+    try:
+        files = list(SKILL_SESSIONS_DIR.glob("session_*.json"))
+    except Exception:
+        files = []
+    usage = {}
+    for fp in files:
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        names = set(_SKILL_LOAD_RE.findall(txt))
+        if not names:
+            continue
+        pf = _SKILL_PLATFORM_RE.search(txt[:2000])
+        plat = pf.group(1) if pf else "?"
+        try:
+            mt = fp.stat().st_mtime
+        except OSError:
+            mt = 0.0
+        for name in names:
+            u = usage.setdefault(name, {"count": 0, "cron": 0, "interactive": 0, "last": 0.0})
+            u["count"] += 1
+            if plat == "cron":
+                u["cron"] += 1
+            else:
+                u["interactive"] += 1
+            if mt > u["last"]:
+                u["last"] = mt
+    for u in usage.values():
+        u["last_str"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(u["last"])) if u["last"] else ""
+    _SKILL_USAGE_CACHE.update({"key": key, "data": usage})
+    _write_usage_cache(key, usage)
+    return usage
+
+
+def _attach_skill_usage(skills: list, usage: dict, top_n: int = 15) -> dict:
+    """把使用次数挂到每条 skill 上，并算出「最近用过 TOP N」+「已归档但仍在被调用」
+
+    排序口径（浩哥要的「一方面次数，一方面最近时间」）：
+        score = 交互次数 × 时间衰减(半衰期 30 天) × 保留降权(默认 0.3)
+    同时保留原始 interactive / cron / last，前端可切成「按次数」或「按最近」。
+    """
+    reserved = _load_skill_reserved()
+    bykey = {}
+    for s in skills:
+        bykey.setdefault(s["slug"], s)
+        bykey.setdefault(s["name"], s)
+    for s in skills:
+        r = reserved.get(s["slug"]) or reserved.get(s["name"])
+        if r:
+            s["reserved"] = True
+            s["reserved_note"] = r.get("note") or "保留但暂不启用"
+            s["reserved_by"] = list(r.get("still_used_by") or [])
+    used = 0
+    for s in skills:
+        u = usage.get(s["slug"]) or usage.get(s["name"])
+        if u:
+            used += 1
+            s["usage"] = {"count": u["count"], "cron": u["cron"],
+                          "interactive": u["interactive"], "last": u["last_str"],
+                          "last_ts": int(u.get("last") or 0),
+                          "score": _usage_score(u, 1.0)[0]}
+
+    rows = []
+    for k, v in usage.items():
+        s = bykey.get(k)
+        r = reserved.get(k) or (reserved.get(s["name"]) if s else None) or {}
+        penalty = float(r.get("penalty") or SKILL_RESERVED_PENALTY) if r else 1.0
+        score, days = _usage_score(v, penalty)
+        rows.append({
+            "slug": k, "name": s["name"] if s else k,
+            "category_label": s["category_label"] if s else "（已归档 / 不在库里）",
+            "source_label": s["source_label"] if s else "-",
+            "in_library": bool(s), "has_quick": bool(s and s["has_quick"]),
+            "reserved": bool(r), "reserved_note": r.get("note") if r else "",
+            "reserved_by": list(r.get("still_used_by") or []) if r else [],
+            "count": v["count"], "cron": v["cron"], "interactive": v["interactive"],
+            "last": v["last_str"], "last_ts": int(v.get("last") or 0),
+            "days": days, "score": score,
+        })
+
+    # 主排序 = 复合评分；分数相同再看次数与最近时间
+    rows.sort(key=lambda x: (-x["score"], -x["interactive"], -x["last_ts"]))
+    hot = [r for r in rows if r["in_library"] and r["interactive"] > 0][:top_n]
+    archived = [r for r in rows if not r["in_library"]][:15]
+    reserved_rows = [r for r in rows if r["reserved"]]
+    return {
+        "top_used": hot, "archived_used": archived,
+        "reserved_used": reserved_rows,
+        "used_skills": used, "usage_total": sum(v["count"] for v in usage.values()),
+        "score_rule": {"half_life_days": SKILL_HOT_HALF_LIFE_DAYS,
+                       "reserved_penalty": SKILL_RESERVED_PENALTY,
+                       "formula": "交互次数 × 0.5^(距今天数/30) × 保留降权"},
+    }
+
+
+def _skills_summary(skills: list) -> dict:
+    def tally(key):
+        d = {}
+        for s in skills:
+            d[s[key]] = d.get(s[key], 0) + 1
+        return d
+    return {
+        "total": len(skills),
+        "by_source": tally("source"),
+        "by_category": tally("category"),
+        "with_quick": sum(1 for s in skills if s["has_quick"]),
+        "with_scripts": sum(1 for s in skills if s["scripts"]),
+        "reserved": sum(1 for s in skills if s.get("reserved")),
+    }
+
+
 @app.get("/api/skills")
-def get_skills():
-    return {"skills": _scan_skills()}
+def get_skills(refresh: int = 0):
+    """refresh=1 强制重扫 session 历史（平时走指纹缓存）"""
+    skills = _scan_skills()
+    usage = _scan_skill_usage(force=bool(refresh))
+    summ = _skills_summary(skills)
+    summ.update(_attach_skill_usage(skills, usage))
+    return {"skills": skills, "summary": summ}
+
+
+@app.get("/api/skills/usage")
+def skills_usage(refresh: int = 0):
+    """单独的用量接口：{usage, top_used, archived_used, reserved_used, used_skills, usage_total}"""
+    usage = _scan_skill_usage(force=bool(refresh))
+    info = _attach_skill_usage(_scan_skills(), usage)
+    return {"usage": usage, **info}
+
+
+def _hot_mark(row: dict) -> str:
+    """速查表里的行尾标记：归档 / 保留（暂不启用）"""
+    tags = []
+    if not row.get("in_library"):
+        tags.append("已归档")
+    if row.get("reserved"):
+        tags.append("保留·暂不启用")
+    return "（%s）" % " / ".join(tags) if tags else ""
+
+
+@app.get("/api/skills/cheatsheet")
+def skills_cheatsheet():
+    """导出速查表（markdown 文本；前端可一键复制或下载）"""
+    skills = _scan_skills()
+    info = _attach_skill_usage(skills, _scan_skill_usage())
+    quick = [s for s in skills if s["has_quick"]]
+    lines = ["# Hermes 技能速查表", "",
+             "> 共 %d 个 skill（其中 %d 个带常用命令，%d 个用过） · 生成于 %s"
+             % (len(skills), len(quick), info["used_skills"], time.strftime("%Y-%m-%d %H:%M")), ""]
+    if info["top_used"]:
+        lines += ["## 〇、最近用过（次数 × 最近使用时间 复合排序）", ""]
+        for i, s in enumerate(info["top_used"], 1):
+            lines.append("%d. **%s** — 交互 %d 次 / 自动 %d 次，最近 %s，评分 %.1f"
+                         % (i, s["name"], s["interactive"], s["cron"], s["last"], s["score"]))
+        lines.append("")
+    if info.get("reserved_used"):
+        lines += ["### 保留但暂不启用（留着手头，不占优先位）", ""]
+        for s in info["reserved_used"]:
+            lines.append("- **%s** — %s（交互 %d 次，最近 %s）"
+                         % (s["slug"], s.get("reserved_note") or "保留备用",
+                            s["interactive"], s["last"]))
+            for who in (s.get("reserved_by") or []):
+                lines.append("  - 仍在被调用：%s" % who)
+        lines.append("")
+    if quick:
+        lines += ["## 一、常用命令（照着复制）", ""]
+        for s in quick:
+            lines.append("### %s  ·  %s" % (s["name"], s["category_label"]))
+            if s["description"]:
+                lines += ["", s["description"]]
+            lines.append("")
+            for c in s["commands"]:
+                lines.append("- **%s**" % c.get("label", "命令"))
+                if c.get("cwd"):
+                    lines.append("  - 目录：`%s`" % c["cwd"])
+                lines += ["  ```bash", "  %s" % c["cmd"], "  ```"]
+                if c.get("note"):
+                    lines.append("  - %s" % c["note"])
+            lines.append("")
+    lines += ["## 二、全部技能（按分类）", ""]
+    cats = {}
+    for s in skills:
+        cats.setdefault(s["category_label"], []).append(s)
+    for cat in sorted(cats):
+        lines += ["### %s（%d）" % (cat, len(cats[cat])), ""]
+        for s in sorted(cats[cat], key=lambda x: x["slug"]):
+            desc = (s["description"] or "").replace("\n", " ")[:120]
+            mark = "（保留·暂不启用）" if s.get("reserved") else ""
+            lines.append("- **%s**（`%s` · %s）%s — %s"
+                         % (s["name"], s["slug"], s["source_label"], mark, desc))
+        lines.append("")
+    return PlainTextResponse(
+        "\n".join(lines),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="hermes-skills-cheatsheet.md"'},
+    )
 
 
 def _find_skill(slug: str) -> dict | None:
@@ -262,10 +955,10 @@ def open_project_chat(payload: dict):
     proj = _find_proj(cfg, proj_id)
     if not proj:
         return {"ok": False, "error": "未找到项目 %s" % proj_id}
-    path = _resolve(proj.get("path", ""))
+    path = _resolve(proj.get("projectPath") or proj.get("runDir") or "")
     if not path.is_dir():
         return {"ok": False, "error": "目录不存在: %s" % path}
-    run_dir = _resolve(proj.get("runDir", proj.get("path", ""))) or path
+    run_dir = _resolve(proj.get("runDir") or str(path)) or path
 
     # 并发保护: 同一项目同时只建一个会话
     with _lock:
@@ -518,6 +1211,44 @@ def cron_run(payload: dict):
 # ---------------------------------------------------------------
 # 活动时间线 — 统计各项目 git 最近提交
 # ---------------------------------------------------------------
+@app.get("/api/evolve/status")
+def evolve_status():
+    """进化系统状态 — 手机可查看"""
+    state_dir = os.path.expanduser("~/.hermes/scripts/evolve/state")
+    result = {"running": False, "phase": "idle", "report": None, "plan": None, "executed": None}
+    if os.path.exists(f"{state_dir}/RUNNING"):
+        result["running"] = True
+        result["phase"] = open(f"{state_dir}/phase").read().strip() if os.path.exists(f"{state_dir}/phase") else "unknown"
+        result["start_time"] = open(f"{state_dir}/start_time").read().strip() if os.path.exists(f"{state_dir}/start_time") else ""
+    if os.path.exists(f"{state_dir}/plan.md"):
+        result["plan"] = open(f"{state_dir}/plan.md").read()
+    if os.path.exists(f"{state_dir}/executed.md"):
+        result["executed"] = open(f"{state_dir}/executed.md").read()
+    if os.path.exists(f"{state_dir}/report.md"):
+        result["report"] = open(f"{state_dir}/report.md").read()
+    return result
+
+
+@app.get("/api/evolve/report")
+def evolve_report():
+    """进化报告 — 手机可查看"""
+    report_file = os.path.expanduser("~/.hermes/scripts/evolve/state/report.md")
+    if os.path.exists(report_file):
+        return {"content": open(report_file).read(), "time": os.path.getmtime(report_file)}
+    return {"content": "暂无报告", "time": 0}
+
+
+@app.get("/api/evolve/log")
+def evolve_log():
+    """进化日志 — 手机可查看"""
+    import datetime
+    log_file = os.path.expanduser(f"~/.hermes/scripts/evolve/logs/evolve-{datetime.datetime.now().strftime('%Y-%m-%d')}.log")
+    if os.path.exists(log_file):
+        lines = open(log_file).readlines()
+        return {"lines": lines[-50:], "total": len(lines)}
+    return {"lines": [], "total": 0}
+
+
 @app.get("/api/activity")
 def activity():
     """扫描各项目最近的 git 提交, 拼出活动时间线"""
@@ -1080,32 +1811,65 @@ def _wait_port(port: int, timeout: float = 12.0) -> bool:
     return False
 
 
+def _static_site_ready(sid: str) -> bool:
+    cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    svc, _pr = _find_service_any(cfg, sid)
+    return bool(svc and svc.get("kind") == "static" and svc.get("ready"))
+
+
 @app.post("/api/start/{proj_id}")
 def start(proj_id: str):
     with _lock:
         cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
         proj = _find_proj(cfg, proj_id)
         if not proj:
-            return {"ok": False, "error": "未找到项目 %s" % proj_id}
+            return {"ok": False, "error": "未找到项目/服务 %s" % proj_id}
+        # 零进程静态站: 直接挂载, 无需启动
+        if proj.get("kind") == "static" and proj.get("mountMode") == "inline":
+            if proj.get("ready"):
+                return {"ok": True, "msg": "%s 是零进程静态站, 无需启动, 直接打开即可"
+                        % proj.get("name", proj_id), "siteUrl": proj.get("siteUrl"), "static": True}
+            return {"ok": False, "error": "静态站点尚未构建 (缺 index.html): %s" % proj.get("staticDir", "")}
+        if proj.get("kind") == "static" and not proj.get("canStart"):
+            return {"ok": False, "error": "静态站点未配置服务端口 (servePort), 无法起静态服务器"}
+        # ★ 静态站端口模式: 先看端口上有没有一个"能正常应答"的服务器。
+        #   后端重启后 _procs 是空的, 但上一轮拉起的静态服务器可能还活着 ——
+        #   此时直接沿用(adopt), 不要再拉一个(会端口冲突)。
+        if proj.get("kind") == "static" and proj.get("mountMode") == "port":
+            sp = int(proj.get("servePort") or 0)
+            if sp and _http_ok(sp):
+                return {"ok": True, "msg": "文档站已在运行 (沿用已存在的静态服务器)",
+                        "url": proj.get("url"), "port": sp, "adopted": True,
+                        "alreadyRunning": True}
+            # 端口占着却不作答 = 僵死的静态服务器 -> 清掉, 下面重新拉起
+            if sp and _is_active(sp):
+                _free_stale_site_port(sp)
         if proj_id in _procs and _procs[proj_id].poll() is None:
-            if _is_active(proj.get("port", 0)):
+            if _is_active(proj.get("port", 0)) or proj.get("kind") != "web":
                 return {"ok": True, "msg": "已在运行"}
         cmd = proj.get("cmd", "")
         if not cmd:
-            return {"ok": False, "error": "该项目无启动命令"}
-        run_dir = _resolve(proj.get("runDir", proj.get("path")))
-        cmd = _expand_cmd(cmd, run_dir, _resolve(proj.get("path", "")))
+            return {"ok": False, "error": "该服务无启动命令"}
+        run_dir = _resolve(proj.get("runDir") or proj.get("projectPath"))
+        cmd = _expand_cmd(cmd, run_dir, _resolve(proj.get("projectPath") or str(run_dir)))
         log = ROOT / "logs" / f"{proj_id}.log"
         log.parent.mkdir(exist_ok=True)
         try:
-            proc = subprocess.Popen(
-                cmd, shell=True, cwd=str(run_dir),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True)
+            # ★ 输出直接落文件, 不再用 PIPE + 排水线程。
+            #   走 PIPE 时读端属于后端: 后端一重启/被杀, 读端消失, 长驻子进程
+            #   之后每写一行日志就 BrokenPipeError。对静态服务器是致命的 ——
+            #   它在 send_response() 写响应头之前就炸, 表现为"端口在听但页面空白"。
+            #   直写文件后子进程完全不再依赖后端的存活。
+            lf = open(log, "wb")
+            try:
+                proc = subprocess.Popen(
+                    cmd, shell=True, cwd=str(run_dir),
+                    stdout=lf, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True)
+            finally:
+                lf.close()          # 子进程已持有自己的 fd
             _procs[proj_id] = proc
-            # 后台收集输出到日志文件
-            threading.Thread(target=_drain, args=(proc, log), daemon=True).start()
         except Exception as e:
             return {"ok": False, "error": "拉起进程失败: %s" % e}
 
@@ -1113,17 +1877,37 @@ def start(proj_id: str):
         port = proj.get("port", 0)
         started = time.time()
         if port:
-            ok = _wait_port(port, timeout=12)
+            # 静态站端口模式: 必须等"真的能应答", 不能只等 lsof。
+            # 否则端口上还占着一个僵死的旧进程时, lsof 会立刻返回成功, 报出
+            # "0s 就绪" —— 而实际上我们刚拉起的进程已经因端口冲突退出了。
+            is_static_port = proj.get("kind") == "static" and proj.get("mountMode") == "port"
+            if is_static_port:
+                deadline = time.time() + 12
+                ok = False
+                while time.time() < deadline:
+                    if proc.poll() is not None:      # 自己拉起的进程已退出 -> 不用再等
+                        ok = False
+                        break
+                    if _http_ok(port, timeout=2):
+                        ok = True
+                        break
+                    time.sleep(0.4)
+            else:
+                ok = _wait_port(port, timeout=12)
             if not ok:
                 # 读日志尾部找真实报错, 反馈给前端
                 err_tail = ""
                 if log.exists():
                     err_tail = "\n".join(log.read_text(encoding="utf-8", errors="ignore")
                                          .splitlines()[-15:])
-                # 清理失败进程
-                for pid_proc in list(_procs.values()):
-                    if pid_proc.poll() is None:
-                        try: os.killpg(os.getpgid(pid_proc.pid), signal.SIGKILL)
+                # ★ 只清理"本次刚拉起"的这个进程。
+                #   早先这里遍历 _procs 全杀 —— 于是一个静态站启动失败,
+                #   会把其他正在运行的服务一并毙掉, 属于自己引入的连带故障。
+                if proc.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        try: proc.kill()
                         except Exception: pass
                 _procs.pop(proj_id, None)
                 return {"ok": False, "error": "启动失败: 端口 %d %d 秒内未就绪.\n%s"
@@ -1143,6 +1927,8 @@ def start(proj_id: str):
 def stop(proj_id: str):
     cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
     proj = _find_proj(cfg, proj_id) or {}
+    if proj.get("kind") == "static" and proj.get("mountMode") != "port":
+        return {"ok": True, "msg": "零进程静态站无进程可停止", "static": True}
     port = proj.get("port", 0)
     killed = False
     with _lock:
@@ -1154,9 +1940,10 @@ def stop(proj_id: str):
             except Exception:
                 try: proc.terminate()
                 except Exception: pass
-    # 也杀端口进程(兜底, 用 pkill 管端口)
+    # 兜底: 端口还被占着就按"归属"清掉。**不要**用 `pkill -f ":<port>"` ——
+    # 那种全局字符串匹配会误杀命令行里恰好含 `:<port>` 的其他进程。
     if port:
-        subprocess.run(["pkill", "-f", ":%d" % port], capture_output=True)
+        _kill_port_owner(port, [proj.get("runDir", ""), proj.get("projectPath", "")])
     return {"ok": True, "msg": "已停止" if killed else "未发现运行进程", "port": port}
 
 @app.get("/api/status/{proj_id}")
@@ -1169,18 +1956,82 @@ def status(proj_id: str):
     if log.exists():
         lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
         tail = "\n".join(lines[-30:])
-    return {"id": proj_id, "active": _is_active(port) if port else False,
-            "port": port, "log": tail}
+    kind = proj.get("kind", "web")
+    health = ""
+    if kind == "static" and proj.get("mountMode") == "inline":
+        active = bool(proj.get("ready"))
+    elif kind == "static" and proj.get("mountMode") == "port":
+        # 静态站必须真发一次 HTTP 请求判活: 进程活着/端口在听不代表能服务
+        listening = _is_active(port)
+        active = _http_ok(port) if listening else False
+        health = "ok" if active else ("no-response" if listening else "down")
+    else:
+        active = _is_active(port) if port else _pid_alive(proj_id)
+    return {"id": proj_id, "active": active, "kind": kind, "port": port,
+            "health": health,
+            "mountMode": proj.get("mountMode", ""),
+            "url": proj.get("url", ""), "siteUrl": proj.get("siteUrl", ""),
+            "log": tail}
 
-def _find_proj(cfg: dict, proj_id: str):
+
+@app.get("/api/services")
+def list_services():
+    """把全部项目下的服务平铺成一张表, 供总览/全局快速启停。"""
+    cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    out = []
     for cat in cfg["categories"]:
         for pr in cat["projects"]:
-            if pr.get("id") == proj_id:
-                return pr
-            for c in pr.get("children", []):
-                if c.get("id") == proj_id:
-                    return c
+            bp = _build_project(pr)
+            for s in bp["services"]:
+                out.append({
+                    **s,
+                    "projectId": pr["id"],
+                    "projectName": pr["name"],
+                    "projectPath": bp["path"],
+                    "category": cat["name"],
+                    "git": bp["git"],
+                })
+    return {"ok": True, "services": out, "total": len(out),
+            "running": sum(1 for s in out if s["active"]),
+            "staticReady": sum(1 for s in out if s["kind"] == "static" and s["active"])}
+
+def _find_proj(cfg: dict, sid: str):
+    """按 id 找可启动目标。先按服务 id 精确匹配, 再按项目 id 取主服务。
+    统一返回带 cmd / runDir / port / kind / name / id 的扁平 dict。
+    """
+    for cat in cfg["categories"]:
+        for pr in cat["projects"]:
+            p_path = _resolve(pr.get("path", ""))
+            for s in _raw_services(pr):
+                if s.get("id") == sid:
+                    return _build_service(s, p_path)
+    for cat in cfg["categories"]:
+        for pr in cat["projects"]:
+            if pr.get("id") != sid:
+                continue
+            p_path = _resolve(pr.get("path", ""))
+            svcs = [_build_service(s, p_path) for s in _raw_services(pr)]
+            main = next((s for s in svcs if s.get("canStart")), None)
+            if main:
+                return main
+            doc = next((s for s in svcs if s["kind"] == "static"), None)
+            if doc:
+                return doc
+            return {"id": sid, "name": pr["name"], "kind": "app", "cmd": "",
+                    "runDir": str(p_path), "port": pr.get("port", 0),
+                    "url": pr.get("url", ""), "active": False, "canStart": False}
     return None
+
+
+def _find_service_any(cfg: dict, sid: str):
+    """只按服务 id 精确查找 (供静态站挂载用)"""
+    for cat in cfg["categories"]:
+        for pr in cat["projects"]:
+            p_path = _resolve(pr.get("path", ""))
+            for s in _raw_services(pr):
+                if s.get("id") == sid:
+                    return _build_service(s, p_path), pr
+    return None, None
 
 def _drain(proc, log: Path):
     """持续把子进程输出写进日志文件"""
@@ -1194,16 +2045,19 @@ def _drain(proc, log: Path):
 
 @app.post("/api/open/{proj_id}")
 def open_proj(proj_id: str):
-    """用 Finder 打开项目目录"""
+    """用 Finder 打开项目/服务目录"""
     cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
     proj = _find_proj(cfg, proj_id)
     if not proj:
-        return {"ok": False, "error": "未找到项目"}
-    path = _resolve(proj.get("path", ""))
+        return {"ok": False, "error": "未找到项目/服务"}
+    # 优先服务工作目录, 退回项目根
+    path = _resolve(proj.get("runDir") or proj.get("projectPath") or "")
+    if not path.is_dir():
+        path = _resolve(proj.get("projectPath") or "")
     if not path.is_dir():
         return {"ok": False, "error": "目录不存在: %s" % path}
     subprocess.Popen(["open", str(path)])
-    return {"ok": True, "msg": "已打开 %s" % proj["name"]}
+    return {"ok": True, "msg": "已打开 %s" % proj.get("name", proj_id)}
 
 @app.get("/api/health")
 def health():
@@ -1843,6 +2697,199 @@ def weekly_doc_preview(payload: dict | None = None):
         return {"ok": False, "error": str(e)}
 
 
+# ── Archify 架构图查看器 ──
+
+@app.get("/api/archify/view")
+def archify_view(file: str = ""):
+    """代理本地 archify HTML 文件, 通过 HTTP 访问 (绕过浏览器 file:// 限制)."""
+    from fastapi.responses import FileResponse, HTMLResponse
+    import urllib.parse
+    from pathlib import Path
+    if not file:
+        return HTMLResponse("<h3>缺少 file 参数</h3>", status_code=400)
+    # URL decode
+    fp = Path(urllib.parse.unquote(file))
+    if not fp.exists():
+        return HTMLResponse(f"<h3>文件不存在</h3><p>{fp}</p>", status_code=404)
+    if not fp.suffix.lower() in ('.html', '.htm'):
+        return HTMLResponse("<h3>仅支持 HTML 文件</h3>", status_code=403)
+    # 安全：仅允许用户目录下的文件
+    try:
+        fp.resolve().relative_to(Path.home().resolve())
+    except ValueError:
+        return HTMLResponse("<h3>仅允许访问用户目录下的文件</h3>", status_code=403)
+    return FileResponse(str(fp), media_type="text/html; charset=utf-8")
+
+
+@app.get("/api/archify/list")
+def archify_list():
+    """兼容旧调用 -> 委托给 /api/visuals/scan?type=archify"""
+    return visuals_scan(type_filter="archify")
+
+
+@app.get("/api/visuals/scan")
+def visuals_scan(type_filter: str = ""):
+    """动态扫描所有可视化资产 (archify/drawio/PNG/自建HTML报告).
+    每次请求实时扫描磁盘, 新增/删除自动反映.
+
+    可选 type_filter: archify | drawio | image | html-report | pdf
+    """
+    import os as _os
+    import re as _re
+    import time as _time
+
+    exclude = {'node_modules','__pycache__','.git','.claude','Library/Caches',
+               '.obsidian','.hermes','.Trash','Pictures','Movies','Music',
+               '低码工作台','low-code','lowcode','__MACOSX'}
+    search_roots = [
+        _os.path.expanduser("~/Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/1. 财务系统"),
+        # 跨模块整体架构产出 (archify 出的全景图 / 单据链路 / 枢纽图) —— 必须单独加,
+        # 否则它既不在 1. 财务系统 下, 也不在任何其他根里, 新增图会"一张都看不到"
+        _os.path.expanduser("~/Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/整体架构"),
+        _os.path.expanduser("~/Downloads/我的项目/2026 年 1 月 7 日集团统建项目/财务系统"),
+        _os.path.expanduser("~/Downloads/我的项目/2026 年 1 月 7 日集团统建项目/00_应用架构图导航"),
+        _os.path.expanduser("~/Downloads/project/mine/personal-workbench/docs"),
+        _os.path.expanduser("~/Downloads/笔记/笔记/wiki/synthesis"),
+        _os.path.expanduser("~/Downloads/笔记/笔记/wiki/output"),
+    ]
+
+    raw = []
+    for root in search_roots:
+        if not _os.path.isdir(root): continue
+        for dirpath, dirnames, filenames in _os.walk(root):
+            # archify 工作目录 .archify/ 平时整棵跳过 (里面全是 candidate.json/收据等中间产物),
+            # 但其中的 <code>-func / <code>-flow 子目录放的是**最终产物** —— 必须放行,
+            # 否则就会出现「批量生成的几十张应用图, 可视化中心一张都看不到」。
+            _base = _os.path.basename(dirpath)
+            if _base == '.archify':
+                dirnames[:] = [d for d in dirnames
+                               if d.endswith('-func') or d.endswith('-flow')]
+                continue
+            if _base.endswith('-func') or _base.endswith('-flow'):
+                dirnames[:] = []
+            else:
+                # .archify 是点开头目录, 常规规则会连带它整棵剪掉;
+                # 这里单独放行, 由下一层的 .archify 分支再筛出 *-func / *-flow
+                dirnames[:] = [d for d in dirnames
+                               if (d not in exclude and not d.startswith('.'))
+                               or d == '.archify']
+            for fname in filenames:
+                ext = _os.path.splitext(fname)[1].lower()
+                fp = _os.path.join(dirpath, fname)
+
+                if ext == '.drawio':
+                    title = fname.replace('.drawio','')
+                    raw.append({'path': fp, 'title': title, 'kind': 'drawio', 'size_kb': round(_os.path.getsize(fp)/1024,1)})
+
+                elif ext in ('.png','.svg'):
+                    if not any(kw in fname for kw in ['架构','流程','状态','模块','系统','集成','CQRS','依赖','层级','数据流','凭证','引擎','布局','整体','业务','入口','全景','导航']):
+                        continue
+                    title = fname.replace('.drawio.png','').replace('.png','').replace('.svg','')
+                    raw.append({'path': fp, 'title': title, 'kind': 'image', 'size_kb': round(_os.path.getsize(fp)/1024,1)})
+
+                elif ext == '.pdf':
+                    title = fname.replace('.pdf','')
+                    raw.append({'path': fp, 'title': title, 'kind': 'pdf', 'size_kb': round(_os.path.getsize(fp)/1024,1)})
+
+                elif ext in ('.html','.htm'):
+                    try:
+                        with open(fp, 'r', encoding='utf-8', errors='ignore') as fh:
+                            head = fh.read(3000)
+                            tm = _re.search(r'<title>([^<]+)</title>', head)
+                            title = tm.group(1).replace(' Diagram','').strip() if tm else fname.replace('.html','')
+                            if 'archify' in head.lower():
+                                if '_v2.16-backup' in fname:
+                                    continue
+                                kind = 'archify'
+                            elif '<!DOCTYPE html>' in head[:50].upper():
+                                kind = 'html-report'
+                            else:
+                                continue  # skip unknown HTML
+                            raw.append({'path': fp, 'title': title, 'kind': kind, 'size_kb': round(_os.path.getsize(fp)/1024,1)})
+                    except Exception:
+                        pass
+
+    # 过滤类型
+    if type_filter:
+        raw = [f for f in raw if f['kind'] == type_filter]
+
+    # 分组: project -> module -> [files grouped by title base]
+    groups = {}
+    for f in raw:
+        p = f['path']
+        if '19. 五矿统建系统' in p or '集团统建项目' in p:
+            proj = '五矿统建 · 财务系统'
+            m = _re.search(r'财务系统/(\d+\.?\s*\S+?)/', p)
+            module = m.group(1) if m else ''
+            if '00_架构图导航' in p: module = '00-架构图总导航'
+            elif '00_应用架构图导航' in p: module = '00-应用架构总入口'
+            elif '/整体架构/' in p: module = '0-整体架构（跨域枢纽）'
+            if not module:
+                # 根目录文件归入 '根目录'
+                module = '根目录 & 导航页'
+        elif 'personal-workbench' in p or '轻推监控' in p:
+            proj = '个人工作台'
+            module = ''
+        elif 'wiki' in p:
+            proj = '知识库'
+            module = ''
+        else:
+            proj = '其他'
+            module = ''
+        groups.setdefault(proj, {}).setdefault(module, []).append(f)
+
+    # 模块内按 title base 去重 (同名 drawio + PNG + archify 关联到同一行)
+    from urllib.parse import quote
+    from collections import defaultdict
+    result = []
+    type_total = defaultdict(int)
+    proj_order = ['五矿统建 · 财务系统', '个人工作台', '知识库']
+    for proj_name in proj_order:
+        if proj_name not in groups: continue
+        mods = groups[proj_name]
+        proj_modules = []
+        proj_total = 0
+        for mod_name in sorted(mods.keys()):
+            mod_files = mods[mod_name]
+            # 按 title 聚合 (同一主题的不同格式 → 一行)
+            by_title = defaultdict(list)
+            for f in mod_files:
+                base = f['title']
+                # 清理常见前缀, 归一化 title base
+                base = _re.sub(r'^(1-|2-|3-|4-|应付报账_|总账_|应收_|共享运营_|会计引擎_)', '', base)
+                by_title[base].append(f)
+
+            items = []
+            for base, assets in sorted(by_title.items()):
+                # 主显示名用第一个资产的 title
+                display = min(assets, key=lambda x: len(x['title']))['title']
+                kinds = {}
+                for a in assets:
+                    k = a['kind']
+                    if k == 'archify':
+                        kinds['archify_url'] = f'/api/archify/view?file={quote(a["path"])}'
+                        kinds['archify_size'] = a['size_kb']
+                    elif k == 'drawio':
+                        kinds['drawio_path'] = a['path']
+                    elif k == 'image':
+                        kinds['image_url'] = f'/api/archify/view?file={quote(a["path"])}'
+                    elif k in ('html-report','pdf'):
+                        kinds[f'{k}_url'] = f'/api/archify/view?file={quote(a["path"])}'
+                    else:
+                        kinds['view_url'] = f'/api/archify/view?file={quote(a["path"])}'
+                    type_total[k] += 1
+                items.append({'title': display, **kinds})
+
+            proj_modules.append({'name': mod_name, 'items': items, 'count': len(items)})
+            proj_total += len(items)
+        result.append({'name': proj_name, 'modules': proj_modules, 'total': proj_total})
+
+    return {"ok": True, "projects": result, "total": len(raw), "types": dict(type_total)}
+
+
+# ── 日报 ──
+
+
 # ── 日报 ──
 
 @app.get("/api/daily/dates")
@@ -1871,6 +2918,822 @@ def daily_report(date: str = ""):
         return {"ok": False, "error": str(e)}
 
 
+# ── 轻推消息沉淀 ──
+
+@app.get("/api/sediment/list")
+def sediment_list():
+    """列出已有沉淀文件."""
+    from pathlib import Path
+    sed_dir = Path.home() / "Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/消息沉淀"
+    if not sed_dir.exists():
+        return {"ok": True, "files": []}
+    files = []
+    for f in sorted(sed_dir.glob("*_财务系统消息沉淀.md"), reverse=True):
+        date_str = f.stem.replace("_财务系统消息沉淀", "")
+        files.append({"date": date_str, "filename": f.name, "size": f.stat().st_size})
+    return {"ok": True, "files": files}
+
+
+@app.get("/api/sediment/get")
+def sediment_get(date: str):
+    """获取某天沉淀内容."""
+    from pathlib import Path
+    sed_dir = Path.home() / "Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/消息沉淀"
+    filepath = sed_dir / f"{date}_财务系统消息沉淀.md"
+    if not filepath.exists():
+        return {"ok": False, "error": "文件不存在"}
+    return {"ok": True, "date": date, "content": filepath.read_text(encoding="utf-8")}
+
+
+@app.post("/api/sediment/run")
+def sediment_run(payload: dict | None = None):
+    """手动触发沉淀生成. payload: {date: 'YYYY-MM-DD'}."""
+    import subprocess as _sp
+    payload = payload or {}
+    date = payload.get("date", "")
+    pw_dir = Path(__file__).parent
+    cmd = ["python3", "qingtui_sediment.py"]
+    if date:
+        cmd.append(date)
+    try:
+        r = _sp.run(cmd, capture_output=True, text=True, timeout=180, cwd=str(pw_dir))
+        return {"ok": r.returncode == 0, "stdout": r.stdout[-2000:], "stderr": r.stderr[-500:]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/sediment/data")
+def sediment_data(date: str):
+    """返回某天沉淀的结构化 JSON 数据 (含消息全文/群名/发送人/统计)."""
+    from pathlib import Path
+    import json as _json
+    sed_dir = Path.home() / "Downloads/笔记/笔记/项目记录/赛迪/19. 五矿统建系统/消息沉淀"
+    json_path = sed_dir / f"{date}_财务系统消息沉淀.json"
+    if json_path.exists():
+        return _json.loads(json_path.read_text(encoding="utf-8"))
+    # JSON 不存在则尝试从 MD 文件返回纯文本
+    md_path = sed_dir / f"{date}_财务系统消息沉淀.md"
+    if md_path.exists():
+        return {"date": date, "ai_summary": md_path.read_text(encoding="utf-8"), "messages": [], "stats": {}}
+    return {"ok": False, "error": "文件不存在"}
+
+
+# ── 统建架构文档站 ──────────────────────────────────────────────
+
+def _docsite_stats() -> dict:
+    """扫描 dist 统计页数 / 文件数 / 体积 / 最近构建时间。"""
+    if not DOCSITE_DIST.is_dir():
+        return {"built": False, "pages": 0, "files": 0, "size": 0, "built_at": None}
+    pages = files = size = 0
+    newest = 0.0
+    for dirpath, _dirs, filenames in os.walk(DOCSITE_DIST):
+        for name in filenames:
+            try:
+                st = os.stat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            files += 1
+            size += st.st_size
+            newest = max(newest, st.st_mtime)
+            if name.endswith(".html"):
+                pages += 1
+    return {
+        "built": True, "pages": pages, "files": files, "size": size,
+        "built_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(newest)) if newest else None,
+    }
+
+
+@app.get("/api/docsite/info")
+def docsite_info():
+    """文档站状态: 页数 / 体积 / 构建时间 / 访问地址。"""
+    return {
+        "ok": True,
+        "url": DOCSITE_URL,
+        "root": str(DOCSITE_ROOT),
+        "root_exists": DOCSITE_ROOT.is_dir(),
+        **_docsite_stats(),
+    }
+
+
+def _site_page_url(rel: str) -> str:
+    """dist 内相对路径 → 站点 URL（cleanUrls=false，保留 .html）"""
+    rel = rel.replace(os.sep, "/")
+    if rel == "index.html":
+        return DOCSITE_URL
+    if rel.endswith("/index.html"):
+        return DOCSITE_URL + rel[: -len("index.html")]
+    return DOCSITE_URL + rel
+
+
+@app.get("/api/docsite/diagrams")
+def docsite_diagrams():
+    """文档站里嵌入的 archify 图清单。
+
+    每张返回: 标题 / 体积 / 独立打开链接 / 内嵌链接 / 引用了它的站点页面。
+    「重建站点」按钮会重生成 dist，所以这里实时扫 dist，不缓存。
+    """
+    from urllib.parse import quote
+
+    dia_dir = DOCSITE_DIST / "diagrams"
+    if not dia_dir.is_dir():
+        return {"ok": True, "diagrams": [], "note": "dist/diagrams 不存在，先构建站点"}
+
+    files = sorted(f for f in dia_dir.glob("*.html") if "_v2.16-backup" not in f.name)
+
+    # 反查: 哪几个站点页面引用了这张图（扫 dist 里除 diagrams 外的 html）
+    pages: dict[str, list[str]] = {}
+    for html in DOCSITE_DIST.rglob("*.html"):
+        if html.parent == dia_dir:
+            continue
+        try:
+            txt = html.read_text(encoding="utf-8", errors="ignore")
+        except Exception:                                # noqa: BLE001
+            continue
+        for f in files:
+            if f.name in txt:
+                pages.setdefault(f.name, []).append(_site_page_url(str(html.relative_to(DOCSITE_DIST))))
+
+    out = []
+    for f in files:
+        title = f.stem
+        try:
+            head = f.read_text(encoding="utf-8", errors="ignore")[:4000]
+            m = re.search(r"<title>([^<]+)</title>", head)
+            if m:
+                title = m.group(1).strip()
+        except Exception:                                # noqa: BLE001
+            pass
+        raw = f"{DOCSITE_URL}diagrams/{quote(f.name)}"
+        out.append({
+            "name": f.stem,
+            "title": title,
+            "size_kb": round(f.stat().st_size / 1024, 1),
+            "site_url": raw,                              # 独立打开（完整交互，带工具栏）
+            "embed_url": f"{raw}?embed=1&theme=light",    # iframe 内嵌（只留图面）
+            "pages": sorted(set(pages.get(f.name, [])))[:3],
+        })
+    return {"ok": True, "diagrams": out, "total": len(out)}
+
+
+@app.post("/api/docsite/build")
+def docsite_build(payload: dict | None = None):
+    """重建文档站: gen_docs.py (数据→Markdown) 再 vitepress build。
+
+    payload: {"gen_only": true} 只跑生成器, 不构建站点。
+    """
+    payload = payload or {}
+    if not DOCSITE_ROOT.is_dir():
+        return {"ok": False, "error": f"站点目录不存在: {DOCSITE_ROOT}"}
+
+    node = shutil.which("node") or "/usr/local/bin/node"
+    steps = [["python3", "gen_docs.py"]]
+    if not payload.get("gen_only"):
+        steps.append([node, "./node_modules/vitepress/bin/vitepress.js", "build", "docs"])
+
+    logs = []
+    for cmd in steps:
+        try:
+            r = subprocess.run(cmd, cwd=str(DOCSITE_ROOT),
+                               capture_output=True, text=True, timeout=900)
+        except Exception as e:                       # noqa: BLE001
+            return {"ok": False, "logs": logs, "error": f"{cmd[0]}: {e}", **_docsite_stats()}
+        tail = ((r.stdout or "") + (r.stderr or ""))[-1500:]
+        logs.append({"step": " ".join(cmd), "code": r.returncode, "tail": tail})
+        if r.returncode != 0:
+            return {"ok": False, "logs": logs, **_docsite_stats()}
+    return {"ok": True, "logs": logs, **_docsite_stats()}
+
+
+# ─────────────────────────────────────────────────────────────
+# 服务静态站点: 把 services 里 kind=static 的产物目录 (已构建的文档站)
+# 直接挂到 /site/<service_id>/。**零进程, 不用起 dev server** ——
+# "我只想看某个项目的文档站" 这句话对应的就是这条路。
+# 必须先于下面的 "/" 挂载注册。
+# ─────────────────────────────────────────────────────────────
+from fastapi.responses import FileResponse as _FileResponse, RedirectResponse as _Redirect
+
+
+def _static_site_root(sid: str):
+    """返回 (root: Path, svc: dict) 或 (None, None)"""
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return None, None
+    svc, _pr = _find_service_any(cfg, sid)
+    if not svc or svc.get("kind") != "static":
+        return None, None
+    root = Path(svc.get("staticDir") or "")
+    return (root if root.is_dir() else None), svc
+
+
+def _json_404(msg: str):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"ok": False, "error": msg}, status_code=404)
+
+
+# 很多站点 (如 VitePress 未设 base) 构建出的资源路径是根绝对路径 (/assets/x.js,
+# /guide/x)。挂在 /site/<sid>/ 下时这些路径会打到工作台根目录 -> CSS/JS 全 404,
+# 页面"看起来有内容"但无样式。这里在出 HTML 时把根绝对路径重写为带挂载前缀,
+# 从而不用改被挂载站点自己的构建配置。
+_ABS_REF_RE = re.compile(r'(href|src|poster|data-src|srcset)="/(?!/)')
+_ABS_CSS_RE = re.compile(r'url\(/(?!/)')
+
+
+def _rewrite_root_paths(html: str, sid: str) -> tuple:
+    """把根绝对路径重写成 /site/<sid>/... ; 返回 (新html, 改写次数)"""
+    pre = "/site/%s/" % sid
+    n = [0]
+
+    def _sub(m):
+        n[0] += 1
+        return '%s="%s' % (m.group(1), pre)
+
+    html = _ABS_REF_RE.sub(_sub, html)
+
+    def _subcss(m):
+        n[0] += 1
+        return "url(%s" % pre
+
+    html = _ABS_CSS_RE.sub(_subcss, html)
+    return html, n[0]
+
+
+@app.get("/site/{sid}", include_in_schema=False)
+def service_site_root(sid: str):
+    return _Redirect(url=f"/site/{sid}/")
+
+
+@app.get("/site/{sid}/{rel:path}", include_in_schema=False)
+def service_site_file(sid: str, rel: str = ""):
+    root, svc = _static_site_root(sid)
+    if root is None:
+        return _json_404("未找到静态站服务 %s (仅 kind=static 的服务可挂载)" % sid)
+    rel = (rel or "").lstrip("/")
+    root = root.resolve()
+
+    def _safe(p: Path):
+        """越出 root 一律拒绝"""
+        try:
+            p.resolve().relative_to(root)
+            return p
+        except ValueError:
+            return None
+
+    # 候选顺序: 精确文件 -> cleanUrls 无扩展名补 .html -> 目录 index.html
+    cands = [root / rel] if rel else [root / "index.html"]
+    if rel and not rel.endswith(".html"):
+        cands.append(root / (rel + ".html"))
+        cands.append(root / rel / "index.html")
+
+    hit = None
+    for cand in cands:
+        safe = _safe(cand)
+        if safe is None:
+            return _json_404("非法路径")
+        if safe.is_file():
+            hit = safe
+            break
+
+    if hit is None:
+        # 没找到: 优先返回站点自带的 404.html (VitePress 风格)
+        for name in ("404.html", "index.html"):
+            c = root / name
+            if c.is_file():
+                return _html_or_file(c, sid, status_code=404)
+        return _json_404("文件不存在: %s" % rel)
+
+    return _html_or_file(hit, sid)
+
+
+def _html_or_file(path: Path, sid: str, status_code: int = 200):
+    """HTML 出站前重写根绝对路径 (修 base 不匹配), 其他文件直接 FileResponse"""
+    if path.suffix.lower() not in (".html", ".htm"):
+        return _FileResponse(str(path), status_code=status_code)
+    try:
+        html = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return _FileResponse(str(path), status_code=status_code)
+    html, n = _rewrite_root_paths(html, sid)
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(html, status_code=status_code,
+                        headers={"X-Site-Rewrites": str(n)})
+
+
+@app.get("/api/services/summary")
+def services_summary():
+    """服务总览: 按 kind 分组计数 + 运行中的服务清单"""
+    data = list_services()
+    svcs = data["services"]
+    by_kind = {}
+    for s in svcs:
+        by_kind[s["kind"]] = by_kind.get(s["kind"], 0) + 1
+    static_inline = [s for s in svcs if s["kind"] == "static" and s.get("mountMode") == "inline"]
+    return {
+        "ok": True,
+        "total": data["total"],
+        "running": data["running"],
+        "by_kind": by_kind,
+        "staticInline": len(static_inline),
+        "staticPort": sum(1 for s in svcs if s["kind"] == "static" and s.get("mountMode") == "port"),
+        "running_list": [
+            {"id": s["id"], "name": s["name"], "projectName": s["projectName"],
+             "kind": s["kind"], "port": s["port"], "url": s.get("openTarget") or s["url"]}
+            for s in svcs if s["active"]
+        ],
+    }
+
+
+@app.get("/api/services/scan")
+def services_scan(only: str = ""):
+    """扫描各项目磁盘上的真实入口, 对比已登记配置, 找出"漏登/失效"。
+
+    为什么要扫描: 现在项目基本都是 pnpm / monorepo, 一个仓库里有多个子包、
+    多个入口 (apps/web、apps/api、packages/main ...), 手写 services 一定漏。
+    扫描器按 workspace glob 展开子包, 逐个识别 dev/serve 入口、端口、构建产物,
+    并自动判定静态站该用零进程还是独立端口挂载。
+
+    `only` 可传项目 id, 只扫那一个 (全量扫描要遍历磁盘, 会慢一点)。
+    """
+    try:
+        import service_scanner as ss
+    except Exception as e:
+        return {"ok": False, "error": "扫描器不可用: %s" % e}
+    cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    used: set = set()
+    projects, summary = [], {"missing": 0, "stale": 0, "scanned": 0, "notes": 0}
+    for cat in cfg.get("categories", []):
+        for p in cat.get("projects", []):
+            if only and p.get("id") != only:
+                continue
+            root = _resolve(p.get("path", ""))
+            if not root.is_dir():
+                projects.append({"id": p["id"], "name": p.get("name", ""),
+                                 "exists": False, "missing": [], "stale": [], "notes": []})
+                continue
+            sc = ss.scan_project(root, p["id"], p.get("name", ""), used)
+            dd = ss.diff_against_config(sc, cfg)
+            projects.append({
+                "id": p["id"], "name": p.get("name", ""), "exists": True,
+                "layout": sc["layout"],
+                "packageManager": sc["packageManager"]["name"],
+                "isMonorepo": sc["isMonorepo"],
+                "rootScripts": sc["rootScripts"],
+                "packages": [{"rel": k["rel"], "name": k["name"], "role": k["role"],
+                              "framework": k["framework"], "scripts": k["scripts"],
+                              "depsInstalled": k.get("depsInstalled", True),
+                              "installCmd": k.get("installCmd", ""),
+                              "oneshots": k.get("oneshots", [])}
+                             for k in sc["packages"]],
+                "missing": dd["missing"], "stale": dd["stale"],
+                "notes": sc["notes"],
+            })
+            summary["missing"] += len(dd["missing"])
+            summary["stale"] += len(dd["stale"])
+            summary["scanned"] += len(sc["services"])
+            summary["notes"] += len(sc["notes"])
+    return {"ok": True, "summary": summary, "projects": projects}
+
+
+@app.post("/api/services/apply")
+def services_apply(payload: dict):
+    """把扫描出的候选服务写进 apps.json。
+
+    只做追加: 已登记的 id / 目录不动, 不删除任何东西。写前先备份,
+    写后立刻回读校验 —— 保存与读取必须一致。
+    """
+    pid = (payload or {}).get("projectId", "")
+    items = (payload or {}).get("services") or []
+    if not pid or not items:
+        return {"ok": False, "error": "需要 projectId 与 services"}
+    try:
+        import service_scanner as ss      # 只为 free_port(): 静态站要一个空闲端口
+    except Exception:
+        ss = None
+    with _lock:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        target = None
+        for cat in cfg.get("categories", []):
+            for p in cat.get("projects", []):
+                if p.get("id") == pid:
+                    target = p
+        if target is None:
+            return {"ok": False, "error": "未找到项目 %s" % pid}
+        target.setdefault("services", [])
+        exist_ids = {s.get("id") for s in target["services"]}
+        exist_dirs = {(s.get("dir") or s.get("staticDir") or "").strip("/")
+                      for s in target["services"]}
+        added, skipped = [], []
+        for it in items:
+            sid = it.get("id") or ""
+            d = (it.get("runDir") or it.get("staticDir") or "").strip("/")
+            if not sid:
+                skipped.append({"reason": "缺少 id", "item": it})
+                continue
+            if sid in exist_ids or d in exist_dirs:
+                skipped.append({"reason": "已登记", "id": sid})
+                continue
+            svc = {"id": sid, "name": it.get("name") or sid, "kind": it.get("kind") or "web",
+                   "desc": it.get("desc") or "扫描发现: %s" % (it.get("script")
+                                                              or it.get("staticDir") or ""),
+                   "group": it.get("group") or ""}
+            if it.get("hints"):
+                # 把"起来了也白起"的坑写进配置, 卡片上就能看到
+                svc["note"] = " / ".join(it["hints"])
+            if it.get("kind") == "static":
+                svc["staticDir"] = it.get("staticDir") or it.get("runDir")
+                if it.get("mountMode") == "port":
+                    # 独立端口模式必须给一个空闲端口, 否则启动会失败
+                    if ss is None:
+                        return {"ok": False, "error": "扫描器不可用, 无法分配静态站端口"}
+                    svc["servePort"] = int(it.get("servePort") or ss.free_port())
+            else:
+                svc["dir"] = it.get("runDir") or "."
+                if it.get("port"):
+                    svc["port"] = int(it["port"])
+                if it.get("cmd"):
+                    svc["cmd"] = it["cmd"]
+            target["services"].append(svc)
+            exist_ids.add(sid)
+            exist_dirs.add(d)
+            added.append(svc)
+        # 备份后写回
+        bak = CONFIG.with_suffix(".json.bak")
+        bak.write_text(CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+        CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 回读校验
+        back = json.loads(CONFIG.read_text(encoding="utf-8"))
+        ok = any(p.get("id") == pid for cat in back.get("categories", [])
+                 for p in cat.get("projects", []))
+        if not ok:
+            CONFIG.write_text(bak.read_text(encoding="utf-8"), encoding="utf-8")
+            return {"ok": False, "error": "写回校验失败, 已回滚"}
+    return {"ok": True, "added": added, "skipped": skipped,
+            "msg": "已登记 %d 个服务%s" % (len(added),
+                                        (", 跳过 %d 个" % len(skipped)) if skipped else "")}
+
+
+# ── agent-autoloop 中台（自动化中台） ──────────────────────────────
+# 它自己没有网页。官方 SKILL.md 的原话是:「这里没有网页。用户想要一个页面看
+# 全局, 就替他写一个: 读 GET /v1/state, 密钥是 config.json 的 owner」。所以这里
+# 只做代理 —— owner 密钥(能回答卡片、能停轮次)留在后端, 不进浏览器。
+AUTOLOOP_HOME = HOME / ".agent-autoloop"
+AUTOLOOP_CONFIG = AUTOLOOP_HOME / "config.json"
+AUTOLOOP_PROGRAM = HOME / ".local" / "bin" / "agent-autoloop"
+
+
+def _autoloop_cfg() -> dict:
+    try:
+        return json.loads(AUTOLOOP_CONFIG.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _hub_call(method: str, path: str, payload=None, timeout: float = 8.0):
+    """调中台的口子, 返回 (数据, 错误)。
+
+    ★ 用 http.client, 不用 urllib: urllib 走全局 opener + 系统代理链(macOS
+      _scproxy), 长跑进程里会被深信服云桌面的 dvc-manageproxy 污染 —— 对
+      127.0.0.1 的调用永远不该经过代理。理由与 _http_ok 相同。
+    """
+    cfg = _autoloop_cfg()
+    if not cfg:
+        return None, "本机没装 agent-autoloop(找不到 ~/.agent-autoloop/config.json)"
+    parts = urllib.parse.urlsplit(cfg.get("url") or "http://127.0.0.1:3350")
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"authorization": "Bearer " + str(cfg.get("owner") or ""),
+               "accept": "application/json"}
+    if body is not None:
+        headers["content-type"] = "application/json"
+    conn = http.client.HTTPConnection(parts.hostname or "127.0.0.1",
+                                      parts.port or 3350, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        code = resp.status
+    except Exception as exc:
+        return None, "连不上中台(%s): %s" % (cfg.get("url"), exc)
+    finally:
+        conn.close()
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except Exception:
+        data = {"error": raw.decode("utf-8", "ignore")[:300]}
+    if code >= 400:
+        return None, str(data.get("error") or ("HTTP %d" % code))
+    return data, None
+
+
+def _local_only(request):
+    """CORS 是全开的(*), 任何网页都能 POST 到本机 8899。
+
+    回答卡片、停规则这些是写操作, 只接受本机页面: Origin 要么没有(命令行
+    直接 curl), 要么 host 是 127.0.0.1 / localhost / ::1。
+    """
+    origin = request.headers.get("origin") or ""
+    if not origin:
+        return None
+    try:
+        host = urllib.parse.urlsplit(origin).hostname or ""
+    except Exception:
+        host = ""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return None
+    return {"ok": False, "error": "这类操作只接受本机页面发起的请求"}
+
+
+@app.get("/api/autoloop/state")
+def autoloop_state():
+    """中台总览: 等你决定的卡片 / 在跑与排队 / 最近轮次 / 规则 / 在线 Agent / 用量。
+
+    直接透传 /v1/state 原样结构 —— 页面和 `agent-autoloop status --json` 看的是
+    同一份数据, 不另造一套口径。
+    """
+    data, err = _hub_call("GET", "/v1/state")
+    if err:
+        return {"ok": False, "error": err, "installed": bool(_autoloop_cfg())}
+    return {"ok": True, "state": data}
+
+
+@app.post("/api/autoloop/answer")
+def autoloop_answer(payload: dict, request: Request):
+    """在页面上直接回答卡片。payload: {card: 卡片号, choice: 选项下标(从 0 数)}"""
+    blocked = _local_only(request)
+    if blocked:
+        return blocked
+    body = payload or {}
+    try:
+        card = int(body.get("card") or 0)
+    except Exception:
+        card = 0
+    choice = body.get("choice")
+    if not card or not isinstance(choice, int) or isinstance(choice, bool):
+        return {"ok": False, "error": "要 card(卡片号) 和 choice(整数下标)"}
+    data, err = _hub_call("POST", "/v1/cards/%d/answer" % card, {"choice": choice})
+    if err:
+        return {"ok": False, "error": err}
+    return {"ok": True, "changed": bool(data.get("changed")),
+            "msg": "已回答, Agent 会接着干" if data.get("changed") else "这张卡片已经处理过了"}
+
+
+@app.post("/api/autoloop/resolve")
+def autoloop_resolve(payload: dict, request: Request):
+    """给一张卡片写上处理结果并结案。payload: {card, reason}"""
+    blocked = _local_only(request)
+    if blocked:
+        return blocked
+    body = payload or {}
+    try:
+        card = int(body.get("card") or 0)
+    except Exception:
+        card = 0
+    reason = str(body.get("reason") or "").strip()
+    if not card or not reason:
+        return {"ok": False, "error": "要 card 和 reason(一句处理结果)"}
+    data, err = _hub_call("POST", "/v1/cards/%d/resolve" % card, {"reason": reason[:1000]})
+    if err:
+        return {"ok": False, "error": err}
+    return {"ok": True, "changed": bool(data.get("changed")), "msg": "已结案"}
+
+
+@app.post("/api/autoloop/rule")
+def autoloop_rule(payload: dict, request: Request):
+    """规则控制。payload: {name: 规则名, action: pause|resume|run}"""
+    blocked = _local_only(request)
+    if blocked:
+        return blocked
+    body = payload or {}
+    name = str(body.get("name") or "").strip()
+    action = str(body.get("action") or "").strip()
+    if not name or action not in ("pause", "resume", "run"):
+        return {"ok": False, "error": "要 name 和 action(pause/resume/run)"}
+    data, err = _hub_call(
+        "POST", "/v1/rules/%s/%s" % (urllib.parse.quote(name, safe=""), action), {})
+    if err:
+        return {"ok": False, "error": err}
+    label = {"pause": "已暂停", "resume": "已恢复", "run": "已派这一轮"}[action]
+    return {"ok": True, "changed": bool(data.get("changed", True)), "msg": label}
+
+
+@app.get("/api/autoloop/doctor")
+def autoloop_doctor():
+    """跑一次 agent-autoloop doctor(约 1-3 秒), 给页面做体检用。"""
+    if not AUTOLOOP_PROGRAM.exists():
+        return {"ok": False, "error": "找不到 agent-autoloop 命令(%s)" % AUTOLOOP_PROGRAM}
+    try:
+        r = subprocess.run([str(AUTOLOOP_PROGRAM), "doctor"], capture_output=True,
+                           text=True, timeout=40)
+    except Exception as exc:
+        return {"ok": False, "error": "doctor 跑不起来: %s" % exc}
+    return {"ok": r.returncode == 0, "output": (r.stdout or "") + (r.stderr or ""),
+            "version": _autoloop_version()}
+
+
+def _autoloop_version() -> str:
+    try:
+        r = subprocess.run([str(AUTOLOOP_PROGRAM), "--version"], capture_output=True,
+                           text=True, timeout=15)
+        return (r.stdout or "").strip() or (r.stderr or "").strip()
+    except Exception:
+        return ""
+
+
+# ── 找人通讯录（从轻推消息记录挖「这类问题该找谁」） ────────────────
+# 数据由 backend/contacts_build.py 从轻推本地库（只读）生成，
+# 这里只读 index.json + overrides.json（人工校准，重算不会丢）。
+CONTACTS_DIR = ROOT / "contacts"
+CONTACTS_INDEX = CONTACTS_DIR / "contacts_index.json"
+CONTACTS_OVERRIDES = CONTACTS_DIR / "contacts_overrides.json"
+
+
+def _contacts_load_overrides() -> dict:
+    try:
+        d = json.loads(CONTACTS_OVERRIDES.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _contacts_apply(doc: dict, ov: dict) -> dict:
+    """把人工校准应用到生成物上：置顶 / 隐藏 / 备注。重算后依然生效。"""
+    cats = {c["id"]: c for c in doc.get("categories", [])}
+    for cid, o in (ov.get("categories") or {}).items():
+        c = cats.get(cid)
+        if not c or not isinstance(o, dict):
+            continue
+        hide = {str(x).strip() for x in (o.get("hide") or [])}
+        pin = [str(x).strip() for x in (o.get("pin") or [])]
+        notes = o.get("notes") or {}
+        people = []
+        for p in c["people"]:
+            if p["name"] in hide or p["account_id"] in hide:
+                continue
+            p = dict(p)
+            if p["name"] in notes:
+                p["note"] = notes[p["name"]]
+            if p["name"] in pin or p["account_id"] in pin:
+                p["pinned"] = True
+            people.append(p)
+        order = {n: i for i, n in enumerate(pin)}
+        people.sort(key=lambda p: (0 if p.get("pinned") else 1,
+                                   order.get(p["name"], 999) if p.get("pinned") else 0,
+                                   -p["score"]))
+        c = dict(c)
+        c["people"] = people
+        c["people_total"] = len(people)
+        c["pinned_count"] = sum(1 for p in people if p.get("pinned"))
+        cats[cid] = c
+    doc = dict(doc)
+    doc["categories"] = [cats[c["id"]] for c in doc.get("categories", []) if c["id"] in cats]
+    doc["overrides"] = ov
+    return doc
+
+
+@app.get("/api/contacts")
+def contacts_index():
+    """找人通讯录全文（分类 + 每类排序后的人 + 证据 + 人索引）。"""
+    if not CONTACTS_INDEX.exists():
+        return {"ok": False, "error": "还没生成通讯录，先跑 backend/contacts_build.py",
+                "generated": False}
+    try:
+        doc = json.loads(CONTACTS_INDEX.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": "读不出 contacts_index.json: %s" % exc}
+    doc = _contacts_apply(doc, _contacts_load_overrides())
+    # 回测结果（contacts_backtest.py 写的），页面底部用来交代「这页能信到什么程度」
+    try:
+        bt = json.loads((CONTACTS_DIR / "contacts_backtest.json").read_text(encoding="utf-8"))
+        if isinstance(bt, dict):
+            doc["backtest"] = bt
+    except Exception:
+        pass
+    doc["ok"] = True
+    return doc
+
+
+def _contacts_score(query: str, cat: dict) -> float:
+    """输入一句问题描述 → 给每个分类打分（命中的词越长越准）。
+
+    纯英文/数字词必须带词边界 —— 否则 "uat" 会在 "situation"、"ai" 会在
+    "detail" 里命中。算法与 backend/contacts_backtest.py 的 cat_score 一致。
+    """
+    q = (query or "").lower().strip()
+    if not q:
+        return 0.0
+    score = 0.0
+    for w in cat.get("words", []):
+        wl = (w or "").lower()
+        if not wl:
+            continue
+        if wl.isascii() and wl.isalnum():
+            if re.search(r"(?<![a-z0-9])" + re.escape(wl) + r"(?![a-z0-9])", q):
+                score += 3.0 + min(len(w), 6) * 0.5
+        elif wl in q:
+            score += 3.0 + min(len(w), 6) * 0.5
+    for g in cat.get("groups", []):
+        if g.lower() in q:
+            score += 5.0 + min(len(g), 6) * 0.5
+    return score
+
+
+@app.get("/api/contacts/search")
+def contacts_search(q: str = ""):
+    """页面上「描述一下你的问题」用：先定分类，再给这一类的人。"""
+    data = contacts_index()
+    if not data.get("ok"):
+        return data
+    scored = []
+    for c in data["categories"]:
+        s = _contacts_score(q, c)
+        if s > 0:
+            scored.append((s, c))
+    scored.sort(key=lambda x: -x[0])
+    hits = [{"score": round(s, 1), "id": c["id"], "name": c["name"], "emoji": c["emoji"],
+             "level": c["level"], "note": c["note"], "people": c["people"][:8],
+             "people_total": c["people_total"]} for s, c in scored[:3]]
+    # 没有命中就退回「按最近互动排的活跃人」——有共同群、最近说过话的
+    if not hits:
+        merged = {}
+        for c in data["categories"]:
+            for p in c["people"][:5]:
+                m = merged.setdefault(p["account_id"], dict(p, hit_cats=[]))
+                m["hit_cats"].append({"name": c["name"], "score": p["score"]})
+        top = sorted(merged.values(), key=lambda x: (x.get("days_ago") is None, -x["score"]))[:8]
+        return {"ok": True, "query": q, "hits": [], "fallback": top,
+                "hint": "没命中具体分类，下面是各类里综合分最高的人"}
+    return {"ok": True, "query": q, "hits": hits}
+
+
+@app.post("/api/contacts/override")
+def contacts_override(payload: dict, request: Request):
+    """人工校准：置顶 / 隐藏 / 写备注。重算通讯录不会丢掉这些。"""
+    bad = _local_only(request)
+    if bad:
+        return bad
+    cat = str(payload.get("category") or "").strip()
+    name = str(payload.get("name") or "").strip()
+    action = str(payload.get("action") or "").strip()
+    if not cat or not name or action not in ("pin", "unpin", "hide", "unhide", "note"):
+        return {"ok": False, "error": "category / name / action(pin|unpin|hide|unhide|note) 必填"}
+    ov = _contacts_load_overrides()
+    o = ov.setdefault("categories", {}).setdefault(
+        cat, {"pin": [], "hide": [], "notes": {}})
+    o.setdefault("pin", []); o.setdefault("hide", []); o.setdefault("notes", {})
+    def _drop(lst, v):
+        while v in lst:
+            lst.remove(v)
+    if action == "pin":
+        _drop(o["hide"], name)
+        if name not in o["pin"]:
+            o["pin"].insert(0, name)
+    elif action == "unpin":
+        _drop(o["pin"], name)
+    elif action == "hide":
+        _drop(o["pin"], name)
+        if name not in o["hide"]:
+            o["hide"].append(name)
+    elif action == "unhide":
+        _drop(o["hide"], name)
+    else:
+        note = str(payload.get("note") or "").strip()
+        if note:
+            o["notes"][name] = note
+        else:
+            o["notes"].pop(name, None)
+    CONTACTS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONTACTS_OVERRIDES.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(CONTACTS_OVERRIDES)
+    try:
+        back = json.loads(CONTACTS_OVERRIDES.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": "写回校验失败: %s" % exc}
+    return {"ok": True, "overrides": back, "msg": "已记录（重算通讯录也不会丢）"}
+
+
+@app.post("/api/contacts/rebuild")
+def contacts_rebuild(request: Request):
+    """重算通讯录（跑 contacts_build.py，约 10-20 秒，只读轻推库）。"""
+    bad = _local_only(request)
+    if bad:
+        return bad
+    script = ROOT / "contacts_build.py"
+    if not script.exists():
+        return {"ok": False, "error": "找不到 %s" % script}
+    py = "/usr/local/bin/python3" if Path("/usr/local/bin/python3").exists() else sys.executable
+    try:
+        r = subprocess.run([py, str(script)], capture_output=True, text=True, timeout=240,
+                           cwd=str(ROOT))
+    except Exception as exc:
+        return {"ok": False, "error": "重算失败: %s" % exc}
+    tail = "\n".join(((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-6:])
+    return {"ok": r.returncode == 0, "output": tail}
+
+
+# 统建架构文档站: 独立挂载(不依赖前端 dist), 必须先于 "/" 注册
+if DOCSITE_DIST.is_dir():
+    app.mount("/docsite", StaticFiles(directory=str(DOCSITE_DIST), html=True), name="docsite")
+
 # 若前端已 build, 由后端 serve 静态产物(单端口访问)
 if FRONTEND_DIST.is_dir():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
@@ -1887,6 +3750,13 @@ if FRONTEND_DIST.is_dir():
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         if request.url.path.startswith(("/assets/", "/favicon.ico")):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        # 文档站缺页: 返回 VitePress 自己的 404, 不要回退到工作台 SPA
+        if request.url.path.startswith("/docsite"):
+            ds404 = DOCSITE_DIST / "404.html"
+            if ds404.exists():
+                return FileResponse(str(ds404), status_code=404)
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "Not Found"}, status_code=404)
         if index_file.exists():

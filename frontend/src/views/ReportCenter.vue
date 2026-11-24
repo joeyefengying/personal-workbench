@@ -9,6 +9,7 @@ import {
   listQuarterlyReports, getQuarterlyReport, summarizeQuarterly, writeQuarterlyToLifeOS,
   listYearlyReports, getYearlyReport, summarizeYearly, writeYearlyToLifeOS,
   listDocWeeks, previewWeeklyDoc, generateWeeklyDoc,
+  listSediment, getSediment, runSediment, getSedimentData,
 } from '@/api'
 
 // ── Markdown 渲染 ──
@@ -183,6 +184,7 @@ function onTabChange(key) {
   else if (key === 'quarterly' && !quarters.value.length) loadQuarterlyList()
   else if (key === 'yearly' && !years.value.length) loadYearlyList()
   else if (key === 'doc' && !docWeeks.value.length) loadDocWeeks()
+  else if (key === 'sediment' && !sedFiles.value.length) loadSedimentList()
 }
 
 // ========== WEEKLY (same logic as WeeklyReport.vue) ==========
@@ -479,6 +481,19 @@ const docGenerating = ref(false)
 const docAiSummary = ref('')          // 周报 AI 总结
 const docAiLoading = ref(false)
 
+// ── 消息沉淀 state ──
+const sedFiles = ref([])              // [{date, filename, size}]
+const sedActiveDate = ref('')
+const sedContent = ref('')
+const sedLoading = ref(false)
+const sedRunning = ref(false)
+const sedData = ref(null)             // 结构化 JSON 数据
+const sedView = ref('summary')        // 'summary' | 'messages' | 'stats'
+const sedFilterChannel = ref('')      // 群名筛选
+const sedFilterSender = ref('')       // 发送人筛选
+const sedFilterKeyword = ref('')      // 关键词筛选
+const sedSearchText = ref('')         // 全文搜索
+
 function _fmtDateCn(d) {
   if (!d) return ''
   const [y, m, day] = d.split('-')
@@ -564,6 +579,103 @@ async function doDocGenerate() {
   } catch (e) { message.error('生成失败: ' + (e?.message || e)) }
   finally { docGenerating.value = false }
 }
+
+// ========== 消息沉淀 ==========
+async function loadSedimentList() {
+  try {
+    const d = await listSediment()
+    sedFiles.value = d.files || []
+    if (sedFiles.value.length && !sedActiveDate.value) {
+      sedActiveDate.value = sedFiles.value[0].date
+      loadSedimentContent()
+    }
+  } catch { }
+}
+
+async function loadSedimentContent() {
+  if (!sedActiveDate.value) return
+  sedLoading.value = true
+  sedContent.value = ''
+  sedData.value = null
+  // 重置筛选
+  sedFilterChannel.value = ''
+  sedFilterSender.value = ''
+  sedFilterKeyword.value = ''
+  sedSearchText.value = ''
+  try {
+    // 优先加载结构化 JSON
+    const data = await getSedimentData(sedActiveDate.value)
+    if (data && data.messages && data.messages.length) {
+      sedData.value = data
+      sedContent.value = data.ai_summary || ''
+    } else if (data && data.ai_summary) {
+      sedContent.value = data.ai_summary
+    } else {
+      // fallback: 纯 MD
+      const d = await getSediment(sedActiveDate.value)
+      if (d.ok) sedContent.value = d.content || ''
+    }
+  } catch {
+    // fallback: 纯 MD
+    try {
+      const d = await getSediment(sedActiveDate.value)
+      if (d.ok) sedContent.value = d.content || ''
+    } catch { message.error('加载失败') }
+  }
+  finally { sedLoading.value = false }
+}
+
+// 筛选后的消息列表
+const sedFilteredMessages = computed(() => {
+  if (!sedData.value?.messages) return []
+  let list = sedData.value.messages
+  if (sedFilterChannel.value) {
+    list = list.filter(m => m.channel === sedFilterChannel.value)
+  }
+  if (sedFilterSender.value) {
+    list = list.filter(m => m.sender === sedFilterSender.value)
+  }
+  if (sedFilterKeyword.value) {
+    list = list.filter(m => m.keywords?.includes(sedFilterKeyword.value))
+  }
+  if (sedSearchText.value.trim()) {
+    const q = sedSearchText.value.trim().toLowerCase()
+    list = list.filter(m => m.body?.toLowerCase().includes(q))
+  }
+  return list
+})
+
+// 可用的筛选选项
+const sedChannelOptions = computed(() => {
+  if (!sedData.value?.stats?.channels) return []
+  return sedData.value.stats.channels.map(c => ({ label: `${c.name} (${c.count})`, value: c.name }))
+})
+const sedSenderOptions = computed(() => {
+  if (!sedData.value?.stats?.senders) return []
+  return sedData.value.stats.senders.map(s => ({ label: `${s.name} (${s.count})`, value: s.name }))
+})
+const sedKeywordOptions = computed(() => {
+  if (!sedData.value?.stats?.top_keywords) return []
+  return sedData.value.stats.top_keywords.map(k => ({ label: `${k.keyword} (${k.count})`, value: k.keyword }))
+})
+
+watch(sedActiveDate, () => loadSedimentContent())
+
+async function doSedimentRun() {
+  sedRunning.value = true
+  try {
+    const today = new Date().toISOString().slice(0, 10)
+    const d = await runSediment(today)
+    if (d.ok) {
+      message.success('沉淀生成完成')
+      await loadSedimentList()
+      sedActiveDate.value = today
+    } else {
+      message.error(d.error || d.stderr || '生成失败')
+    }
+  } catch (e) { message.error('生成失败: ' + (e?.message || e)) }
+  finally { sedRunning.value = false }
+}
 </script>
 
 <template>
@@ -582,6 +694,7 @@ async function doDocGenerate() {
       <a-tab-pane key="quarterly" tab="📆 季报" />
       <a-tab-pane key="yearly" tab="📅 年报" />
       <a-tab-pane key="doc" tab="📄 工作周报" />
+      <a-tab-pane key="sediment" tab="🧠 消息沉淀" />
     </a-tabs>
 
     <!-- ===================== DAILY ===================== -->
@@ -949,6 +1062,144 @@ async function doDocGenerate() {
       </div>
     </div>
 
+    <!-- ===================== SEDIMENT (消息沉淀) ===================== -->
+    <div v-if="activeTab === 'sediment'" class="rc-doc-layout">
+      <!-- 左侧文件列表 -->
+      <div class="rc-nav">
+        <div class="rc-nav-head" style="display:flex;align-items:center;justify-content:space-between">
+          <span>沉淀日期</span>
+          <a-button size="small" type="primary" :loading="sedRunning" @click="doSedimentRun">生成今日</a-button>
+        </div>
+        <div class="rc-nav-list">
+          <div
+            v-for="f in sedFiles" :key="f.date"
+            class="rc-nav-item" :class="{active: f.date === sedActiveDate}"
+            @click="sedActiveDate = f.date"
+          >
+            <div>{{ f.date }}</div>
+            <div class="rc-nav-sub">{{ (f.size / 1024).toFixed(0) }} KB</div>
+          </div>
+          <a-empty v-if="!sedFiles.length" description="暂无沉淀" style="padding:40px 0" />
+        </div>
+      </div>
+      <!-- 右侧内容 -->
+      <div class="rc-content">
+        <a-spin :spinning="sedLoading">
+          <!-- 视图切换 -->
+          <div class="sed-toolbar" v-if="sedContent || sedData">
+            <a-radio-group v-model:value="sedView" size="small">
+              <a-radio-button value="summary">📋 AI 总结</a-radio-button>
+              <a-radio-button value="messages">💬 消息流</a-radio-button>
+              <a-radio-button value="stats">📊 统计</a-radio-button>
+            </a-radio-group>
+            <div style="flex:1" />
+            <span v-if="sedData?.stats" class="sed-meta">
+              {{ sedData.stats.total_messages }} 条 · {{ sedData.stats.total_channels }} 群 · {{ sedData.stats.total_senders }} 人
+            </span>
+          </div>
+
+          <!-- AI 总结视图 -->
+          <div v-if="sedView === 'summary' && sedContent" class="rc-card">
+            <div class="rc-card-bd md-body" style="max-height:calc(100vh - 240px);overflow-y:auto" v-html="md(sedContent)" />
+          </div>
+
+          <!-- 消息流视图 -->
+          <div v-if="sedView === 'messages'" class="sed-msg-view">
+            <!-- 筛选栏 -->
+            <div class="sed-filters" v-if="sedData?.messages?.length">
+              <a-select
+                v-model:value="sedFilterChannel" size="small" style="width:200px"
+                placeholder="按群筛选" allowClear :options="sedChannelOptions"
+              />
+              <a-select
+                v-model:value="sedFilterSender" size="small" style="width:160px"
+                placeholder="按人筛选" allowClear :options="sedSenderOptions"
+              />
+              <a-select
+                v-model:value="sedFilterKeyword" size="small" style="width:160px"
+                placeholder="按关键词" allowClear :options="sedKeywordOptions"
+              />
+              <a-input-search
+                v-model:value="sedSearchText" size="small" style="width:180px"
+                placeholder="搜索消息内容" allowClear
+              />
+            </div>
+            <!-- 消息列表 -->
+            <div class="sed-msg-list">
+              <div v-for="m in sedFilteredMessages" :key="m.id" class="sed-msg-item" :class="{mine: m.is_mine}">
+                <div class="sed-msg-meta">
+                  <span class="sed-msg-time">{{ m.time }}</span>
+                  <span class="sed-msg-sender">{{ m.sender }}</span>
+                  <span class="sed-msg-channel">📍 {{ m.channel }}</span>
+                </div>
+                <div class="sed-msg-body">{{ m.body }}</div>
+                <div class="sed-msg-kws" v-if="m.keywords?.length">
+                  <span v-for="kw in m.keywords" :key="kw" class="sed-msg-kw">{{ kw }}</span>
+                </div>
+              </div>
+              <a-empty v-if="!sedFilteredMessages.length" description="无匹配消息" style="padding:40px 0" />
+              <div class="sed-msg-count" v-if="sedFilteredMessages.length">
+                显示 {{ sedFilteredMessages.length }} / {{ sedData?.messages?.length || 0 }} 条
+              </div>
+            </div>
+          </div>
+
+          <!-- 统计视图 -->
+          <div v-if="sedView === 'stats' && sedData?.stats" class="sed-stats-view">
+            <!-- 总览 -->
+            <div class="rc-card">
+              <div class="rc-card-hd">📊 总览</div>
+              <div class="rc-card-bd rc-stats">
+                <div class="rc-stat-item"><span class="rc-stat-num">{{ sedData.stats.total_messages }}</span><span class="rc-stat-label">消息</span></div>
+                <div class="rc-stat-item"><span class="rc-stat-num">{{ sedData.stats.total_channels }}</span><span class="rc-stat-label">群</span></div>
+                <div class="rc-stat-item"><span class="rc-stat-num">{{ sedData.stats.total_senders }}</span><span class="rc-stat-label">参与者</span></div>
+              </div>
+            </div>
+            <!-- 群排行 -->
+            <div class="rc-card" v-if="sedData.stats.channels?.length">
+              <div class="rc-card-hd">📋 群活跃度</div>
+              <div class="rc-card-bd">
+                <div v-for="c in sedData.stats.channels.slice(0, 15)" :key="c.name" class="sed-bar-row"
+                  @click="sedFilterChannel = c.name; sedView = 'messages'">
+                  <span class="sed-bar-label">{{ c.name }}</span>
+                  <div class="sed-bar-track">
+                    <div class="sed-bar-fill" :style="{width: (c.count / sedData.stats.channels[0].count * 100) + '%'}" />
+                  </div>
+                  <span class="sed-bar-count">{{ c.count }}</span>
+                </div>
+              </div>
+            </div>
+            <!-- 人排行 -->
+            <div class="rc-card" v-if="sedData.stats.senders?.length">
+              <div class="rc-card-hd">👤 发言者</div>
+              <div class="rc-card-bd">
+                <div v-for="s in sedData.stats.senders.slice(0, 15)" :key="s.name" class="sed-bar-row"
+                  @click="sedFilterSender = s.name; sedView = 'messages'">
+                  <span class="sed-bar-label">{{ s.name }}</span>
+                  <div class="sed-bar-track">
+                    <div class="sed-bar-fill sed-bar-fill-2" :style="{width: (s.count / sedData.stats.senders[0].count * 100) + '%'}" />
+                  </div>
+                  <span class="sed-bar-count">{{ s.count }}</span>
+                </div>
+              </div>
+            </div>
+            <!-- 关键词 -->
+            <div class="rc-card" v-if="sedData.stats.top_keywords?.length">
+              <div class="rc-card-hd">🔑 关键词</div>
+              <div class="rc-card-bd sed-kw-cloud">
+                <span v-for="k in sedData.stats.top_keywords" :key="k.keyword" class="sed-kw-tag"
+                  @click="sedFilterKeyword = k.keyword; sedView = 'messages'">
+                  {{ k.keyword }} <b>{{ k.count }}</b>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <a-empty v-if="!sedContent && !sedLoading && !sedData" description="选择日期查看沉淀内容" style="padding:60px 0" />
+        </a-spin>
+      </div>
+    </div>
+
     <!-- Export Modal -->
     <a-modal v-model:open="exportVisible" title="导出 Markdown" width="680px" :footer="null">
       <a-spin :spinning="exportLoading">
@@ -1172,6 +1423,61 @@ export default { components: { WeeklyContent } }
   background: #fafbfc; border: 1px solid #eef0f3;
   border-radius: 8px; padding: 16px 20px;
 }
+
+/* ── 消息沉淀 ── */
+.sed-toolbar {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 14px;
+}
+.sed-meta { font-size: 12px; color: #888; }
+.sed-filters {
+  display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.sed-msg-list {
+  max-height: calc(100vh - 280px); overflow-y: auto;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.sed-msg-item {
+  background: #fff; border: 1px solid #eef0f3; border-radius: 8px;
+  padding: 10px 14px; transition: border-color .12s;
+}
+.sed-msg-item:hover { border-color: #d0d5dd; }
+.sed-msg-item.mine { border-left: 3px solid #5e6ad2; background: #f8faff; }
+.sed-msg-meta {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
+  font-size: 11px; color: #888;
+}
+.sed-msg-time { font-variant-numeric: tabular-nums; color: #aaa; }
+.sed-msg-sender { font-weight: 600; color: #333; font-size: 12px; }
+.sed-msg-channel { color: #5e6ad2; }
+.sed-msg-body { font-size: 13px; line-height: 1.6; color: #333; word-break: break-word; }
+.sed-msg-kws { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+.sed-msg-kw {
+  font-size: 10px; padding: 1px 6px; border-radius: 4px;
+  background: #f0f2ff; color: #5e6ad2; border: 1px solid #e0e4ff;
+}
+.sed-msg-count {
+  text-align: center; font-size: 11px; color: #aaa; padding: 8px 0;
+}
+.sed-stats-view { display: flex; flex-direction: column; gap: 14px; }
+.sed-bar-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 4px 0; cursor: pointer; transition: background .12s;
+  border-radius: 4px;
+}
+.sed-bar-row:hover { background: #f5f7fa; }
+.sed-bar-label { width: 160px; flex-shrink: 0; font-size: 12px; color: #333; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sed-bar-track { flex: 1; height: 8px; background: #f0f0f3; border-radius: 4px; overflow: hidden; }
+.sed-bar-fill { height: 100%; background: #5e6ad2; border-radius: 4px; transition: width .3s; }
+.sed-bar-fill-2 { background: #00b96b; }
+.sed-bar-count { width: 36px; text-align: right; font-size: 12px; color: #888; font-variant-numeric: tabular-nums; }
+.sed-kw-cloud { display: flex; flex-wrap: wrap; gap: 6px; }
+.sed-kw-tag {
+  font-size: 12px; padding: 3px 10px; border-radius: 16px;
+  background: #f5f7fa; color: #555; cursor: pointer; transition: all .12s;
+  border: 1px solid #eef0f3;
+}
+.sed-kw-tag:hover { background: #eef4ff; color: #5e6ad2; border-color: #d0d8ff; }
+.sed-kw-tag b { color: #999; font-weight: 500; }
 </style>
 
 <!-- non-scoped: portal Modal & AI card header, Markdown rendered body -->
