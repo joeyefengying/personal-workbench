@@ -27,3 +27,6 @@ backend/contacts/
 backend/skill_usage_cache.json
 backend/qingtui_data/*_state.json
 backend/node_modules/
+
+# 每日巡检/自审报告（生成产物，不入库）
+docs/audit/
