@@ -68,6 +68,10 @@ export function getActivity() {
 export function getSystemEnv() {
   return request('/api/system/env')
 }
+/** 三层知识索引：L1 任务台账 / L2 接口台账 / L3 知识台账 + 待复验队列 */
+export function getKnowledgeLedger({ days = 90, refresh = 0 } = {}) {
+  return request(`/api/knowledge/ledger?days=${days}&refresh=${refresh}`)
+}
 export function getWikiStats() {
   return request('/api/wiki/stats')
 }

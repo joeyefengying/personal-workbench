@@ -63,6 +63,12 @@ const routes = [
     meta: { title: '报告中心', icon: '📋' },
   },
   {
+    path: '/knowledge',
+    name: 'knowledge',
+    component: () => import('@/views/Knowledge.vue'),
+    meta: { title: '知识台账', icon: '🧠' },
+  },
+  {
     path: '/system',
     name: 'system',
     component: () => import('@/views/System.vue'),

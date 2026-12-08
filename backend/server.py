@@ -813,6 +813,23 @@ def get_skills(refresh: int = 0):
     return {"skills": skills, "summary": summ}
 
 
+@app.get("/api/knowledge/ledger")
+def knowledge_ledger(days: int = 90, refresh: int = 0):
+    """三层知识索引：L1 任务台账 / L2 接口台账 / L3 知识台账 + 待复验队列
+
+    days: 超过多少天没动就算「该复验了」（默认 90）
+    refresh=1: 跳过 3 分钟内存缓存，强制重扫 skills 目录
+    """
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from knowledge_ledger import build as _build_knowledge  # noqa: PLC0415
+        return _build_knowledge(stale_days=days, force=bool(refresh))
+    except Exception as e:  # 索引炸了不能把整个工作台带下水
+        return {"available": False, "error": f"{type(e).__name__}: {e}",
+                "stats": {}, "l1": {}, "l2": {}, "l3": {}, "todo": {}}
+
+
 @app.get("/api/skills/usage")
 def skills_usage(refresh: int = 0):
     """单独的用量接口：{usage, top_used, archived_used, reserved_used, used_skills, usage_total}"""

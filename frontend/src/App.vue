@@ -20,6 +20,7 @@ const menuGroups = [
     label: '能力',
     items: [
       { key: '/skills', icon: '🧩', label: 'Skill 目录' },
+      { key: '/knowledge', icon: '🧠', label: '知识台账' },
       { key: '/projects', icon: '🗂️', label: '应用与项目' },
       { key: '/contacts', icon: '📇', label: '找人通讯录' },
       { key: '/automation', icon: '🔄', label: '自动化任务' },
